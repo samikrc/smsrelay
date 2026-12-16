@@ -151,6 +151,7 @@ The screen also shows current status at a glance: whether the service is running
 5. **SmsSender**: wraps `SmsManager`, uses the system default SMS subscription, handles multipart, reports success/failure callbacks to the engine.
 6. **Settings UI** (Compose): the single screen from §5.
 7. **Relay log** (in-app only): minimal diagnostic record of events (window opened/closed, relay success/failure) for troubleshooting "why didn't it forward". Never leaves the device.
+8. **Relay history** (in-app only, user-facing): record of recently relayed SMS — timestamp, recipient, original sender, verbatim body, and outcome (sent / failed / dropped). Displayed in a History tab with a button that clears all entries older than 7 days. Never leaves the device. Entries are stored as JSON-lines in internal storage; volume is trivially low for personal use. Privacy note: bodies include live-at-the-time OTP codes, accepted because OTPs expire in minutes, storage is on-device only, and the app has no network access.
 
 ### 6.3 Reliability model
 
@@ -173,13 +174,13 @@ Notably **not required**: `READ_SMS` — the app never reads the SMS inbox, only
 
 ## 7. Explicitly out of scope
 
-- Confirmation/status SMSes to requesters
 - Relaying via Telegram/webhook/email or any data channel
 - Multiple simultaneous windows or per-sender windows
 - Play Store distribution and its SMS-permission policy compliance
 - SIM selection UI (system default SMS SIM is always used)
 - Encryption (SMS is plaintext by nature)
-- Relay history viewer beyond a minimal diagnostic log
+- Confirmation/status SMSes to requesters (the in-app history is the record of what happened)
+- Cloud sync or export of the relay history — it is on-device only, pruned manually via the clear-old-entries button
 - iOS / cross-platform
 
 ## 8. Testing strategy

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Simple launcher glyph: an envelope with a forward arrow, on dark teal. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#0B3D3A"
+        android:pathData="M0,0h108v108h-108z" />
+    <!-- envelope body -->
+    <path
+        android:fillColor="#E8F1F0"
+        android:pathData="M28,38h52a4,4 0 0 1 4,4v24a4,4 0 0 1 -4,4h-52a4,4 0 0 1 -4,-4v-24a4,4 0 0 1 4,-4z" />
+    <!-- envelope flap -->
+    <path
+        android:fillColor="#9CCBC7"
+        android:pathData="M28,38l26,18l26,-18l0,6l-26,18l-26,-18z" />
+    <!-- forward arrow -->
+    <path
+        android:fillColor="#FFB300"
+        android:pathData="M62,66l14,8l-14,8l0,-5l-12,0l0,-6l12,0z" />
+</vector>

@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Note what is NOT here: android.permission.INTERNET.
+  Per spec §6.4 the app has no network access at all — SMS in, SMS out, nothing
+  else — so relayed OTPs physically cannot leak to any server.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Receive incoming SMS broadcasts (spec §6.3). READ_SMS is deliberately
+         absent: the inbox is never read, only live broadcasts. -->
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <!-- Send forwarded OTPs. -->
+    <uses-permission android:name="android.permission.SEND_SMS" />
+    <!-- Foreground-service persistent notification (Android 13+). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Restart the service after reboot. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Foreground service + the special-use type required on Android 14+. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Needed for the battery-exemption prompt; install-time granted for sideloaded apps. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <application
+        android:label="@string/app_name"
+        android:icon="@drawable/ic_launcher"
+        android:theme="@style/Theme.SmsRelay"
+        android:allowBackup="false"
+        tools:ignore="MissingApplicationIcon">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Passive SMS listener. SMS_RECEIVED is exempt from implicit-broadcast
+             restrictions, so this fires even when the process is cold. -->
+        <receiver
+            android:name=".SmsReceiver"
+            android:exported="true"
+            android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter>
+                <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Per-part SMS send results; internal action, not exported. -->
+        <receiver
+            android:name=".SentResultReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.samikrc.smsrelay.SMS_SENT" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Restarts the relay service after reboot. -->
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true"
+            android:permission="android.permission.RECEIVE_BOOT_COMPLETED">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Reliability backbone: persistent notification + watchdog loop. -->
+        <service
+            android:name=".RelayService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="sms_relay_watchdog" />
+        </service>
+    </application>
+</manifest>

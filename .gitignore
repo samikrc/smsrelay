@@ -1,0 +1,19 @@
+# Build outputs
+build/
+*/build/
+.gradle/
+
+# Local machine config — SDK paths, never commit
+local.properties
+
+# IDE
+.idea/
+*.iml
+.cxx/
+
+# Signing keys — never commit if added later
+*.keystore
+*.jks
+
+# OS noise
+.DS_Store

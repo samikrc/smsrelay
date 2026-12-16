@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SMS Relay</string>
+    <string name="notification_channel_name">SMS Relay service</string>
+    <string name="notification_channel_description">Persistent notification keeping the relay service alive</string>
+    <string name="notification_title">SMS Relay active</string>
+</resources>

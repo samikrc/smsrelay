@@ -1,0 +1,299 @@
+package com.samikrc.smsrelay.core
+
+/**
+ * Pure state machine implementing the relay behavior of spec §3.
+ *
+ * The engine has no Android dependencies and is fully unit-testable. It decides
+ * WHAT should happen; the caller ([com.samikrc.smsrelay.RelayController])
+ * executes the emitted [Effect]s (sending SMS, scheduling retries) and persists
+ * state across process death and reboots.
+ *
+ * States: Idle -> WindowOpen -> Relaying -> Idle.
+ *
+ * @property config the active relay configuration; replace it when settings change
+ */
+class RelayEngine(
+    var config: Config,
+) {
+
+    /**
+     * Runtime configuration of the engine, derived from user settings.
+     *
+     * @property whitelist normalized phone numbers allowed to trigger relays
+     * @property triggerKeyword exact message body (trimmed, case-insensitive) that opens a window
+     * @property windowDurationMillis how long a window stays open, in milliseconds
+     * @property otpRegex classification regex deciding whether an SMS is OTP-looking
+     */
+    data class Config(
+        val whitelist: Set<String> = emptySet(),
+        val triggerKeyword: String = DEFAULT_TRIGGER,
+        val windowDurationMillis: Long = DEFAULT_WINDOW_MILLIS,
+        val otpRegex: Regex = DEFAULT_OTP_REGEX,
+    )
+
+    /**
+     * An open relay window.
+     *
+     * @property owner normalized number of the requester who triggered the window
+     * @property expiresAt epoch millis at which the window silently closes
+     */
+    data class Window(
+        val owner: String,
+        val expiresAt: Long,
+    )
+
+    /**
+     * A matched OTP message that is being sent or retried.
+     *
+     * @property owner normalized number the OTP is being forwarded to
+     * @property expiresAt epoch millis of the originating window's expiry — the retry deadline
+     * @property body verbatim SMS body being forwarded
+     * @property originalSender sender of the OTP message (bank shortcode etc.) — needed for history
+     * @property attempts number of failed send attempts so far
+     */
+    data class PendingRelay(
+        val owner: String,
+        val expiresAt: Long,
+        val body: String,
+        val originalSender: String = "",
+        val attempts: Int = 0,
+    )
+
+    /**
+     * The engine's state hierarchy.
+     */
+    sealed interface State {
+        /** No window open; all non-trigger SMS are ignored. */
+        data object Idle : State
+
+        /**
+         * Window open, waiting for the first OTP-looking SMS.
+         * @property window the open window
+         */
+        data class WindowOpen(val window: Window) : State
+
+        /**
+         * An OTP matched and is being sent/retried. Additional OTPs arriving in
+         * this state are ignored — the first match wins (spec §3.6).
+         * @property pending the relay in progress
+         */
+        data class Relaying(val pending: PendingRelay) : State
+    }
+
+    /**
+     * Side effects the engine asks its caller to perform.
+     */
+    sealed interface Effect {
+        /**
+         * Forward [body] verbatim via SMS to [to].
+         * @property to normalized destination number (the window owner)
+         * @property body verbatim message body, may be long/multipart
+         */
+        data class SendSms(val to: String, val body: String) : Effect
+
+        /** A window was opened or replaced by a valid trigger. Informational — log/persist. */
+        data object WindowOpened : Effect
+
+        /** The relay SMS was sent successfully and the window closed. Informational. */
+        data object WindowClosedByRelay : Effect
+
+        /** The window expired without a successful relay. Informational. */
+        data object WindowExpired : Effect
+
+        /** A send attempt failed but the window is still alive — schedule a retry. */
+        data object RetryScheduled : Effect
+
+        /** A pending relay was dropped because its window expired. Informational. */
+        data object RelayDropped : Effect
+    }
+
+    /**
+     * Classification outcomes for incoming SMS, for diagnostics/logging.
+     */
+    enum class Outcome {
+        /** Valid trigger; window opened or replaced. */
+        TRIGGER_ACCEPTED,
+
+        /** Non-whitelisted sender and no window open; nothing happened. */
+        IGNORED_NOT_WHITELISTED_NO_WINDOW,
+
+        /** Whitelisted sender but not an exact trigger; never relayed. */
+        IGNORED_WHITELISTED_NON_TRIGGER,
+
+        /** Window open but message doesn't match the OTP regex; window stays open. */
+        IGNORED_NOT_OTP,
+
+        /** OTP-ish message arrived while another relay is pending; first match wins. */
+        IGNORED_OTP_WHILE_RELAYING,
+
+        /** Window had already expired when the message arrived. */
+        IGNORED_WINDOW_EXPIRED,
+
+        /** Message matched the OTP regex during an open window; relay started. */
+        OTP_MATCHED_RELAYING,
+    }
+
+    /**
+     * Result of processing one incoming SMS.
+     *
+     * @property outcome how the message was classified, for logging
+     * @property effects effects for the caller to execute, in order
+     */
+    data class Result(
+        val outcome: Outcome,
+        val effects: List<Effect>,
+    )
+
+    /** Current engine state. Mutated only internally; use [restore] to rehydrate. */
+    var state: State = State.Idle
+        private set
+
+    /**
+     * Restores persisted state after process death or reboot.
+     *
+     * Per spec §3.6, an unexpired window is restored; an expired one is discarded
+     * (emitting the expiry effects so the caller can log it).
+     *
+     * @param state the previously persisted state
+     * @param now current epoch millis
+     * @return expiry effects if the restored state was already expired, empty otherwise
+     */
+    fun restore(state: State, now: Long): List<Effect> {
+        this.state = state
+        return expireIfNeeded(now)
+    }
+
+    /**
+     * Processes one incoming SMS according to the classification pipeline of
+     * spec §3.1: whitelisted trigger -> open/replace window; whitelisted
+     * non-trigger -> ignore; non-whitelisted during open window + OTP match ->
+     * relay; everything else -> ignore.
+     *
+     * @param sender originating number or alphanumeric sender ID as received
+     * @param body full message body
+     * @param now current epoch millis
+     * @return classification outcome plus effects to execute
+     */
+    fun onSmsReceived(sender: String, body: String, now: Long): Result {
+        val expiryEffects = expireIfNeeded(now)
+
+        if (PhoneNumber.matchesAny(sender, config.whitelist)) {
+            if (isTrigger(body)) {
+                val window = Window(
+                    owner = PhoneNumber.normalize(sender),
+                    expiresAt = now + config.windowDurationMillis,
+                )
+                state = State.WindowOpen(window)
+                return Result(
+                    Outcome.TRIGGER_ACCEPTED,
+                    expiryEffects + Effect.WindowOpened,
+                )
+            }
+            return Result(Outcome.IGNORED_WHITELISTED_NON_TRIGGER, expiryEffects)
+        }
+
+        return when (val s = state) {
+            is State.Idle -> Result(Outcome.IGNORED_NOT_WHITELISTED_NO_WINDOW, expiryEffects)
+            is State.WindowOpen -> {
+                if (!config.otpRegex.containsMatchIn(body)) {
+                    Result(Outcome.IGNORED_NOT_OTP, expiryEffects)
+                } else {
+                    state = State.Relaying(
+                        PendingRelay(
+                            owner = s.window.owner,
+                            expiresAt = s.window.expiresAt,
+                            body = body,
+                            originalSender = sender,
+                        )
+                    )
+                    Result(
+                        Outcome.OTP_MATCHED_RELAYING,
+                        expiryEffects + Effect.SendSms(to = s.window.owner, body = body),
+                    )
+                }
+            }
+            is State.Relaying -> Result(Outcome.IGNORED_OTP_WHILE_RELAYING, expiryEffects)
+        }
+    }
+
+    /**
+     * Reports successful delivery of the pending relay's SMS parts.
+     *
+     * @param now current epoch millis
+     * @return [Effect.WindowClosedByRelay] if a relay was pending, empty otherwise
+     */
+    fun onSendSuccess(now: Long): List<Effect> {
+        if (state !is State.Relaying) return emptyList()
+        state = State.Idle
+        return listOf(Effect.WindowClosedByRelay)
+    }
+
+    /**
+     * Reports failure of a send attempt. The window survives the failure per
+     * spec §3.3: if it is still unexpired, a retry is scheduled; otherwise the
+     * relay is dropped.
+     *
+     * @param now current epoch millis
+     * @return [Effect.RetryScheduled], or [Effect.RelayDropped] + [Effect.WindowExpired]
+     *         if the retry deadline has passed
+     */
+    fun onSendFailure(now: Long): List<Effect> {
+        val pending = (state as? State.Relaying)?.pending ?: return emptyList()
+        if (now >= pending.expiresAt) {
+            state = State.Idle
+            return listOf(Effect.RelayDropped, Effect.WindowExpired)
+        }
+        state = State.Relaying(pending.copy(attempts = pending.attempts + 1))
+        return listOf(Effect.RetryScheduled)
+    }
+
+    /**
+     * Closes the window if its expiry time has passed. Called before processing
+     * any event (and periodically by the service) so expiry is never missed.
+     *
+     * @param now current epoch millis
+     * @return expiry effects if a window or pending relay just expired, empty otherwise
+     */
+    fun expireIfNeeded(now: Long): List<Effect> {
+        return when (val s = state) {
+            is State.WindowOpen ->
+                if (now >= s.window.expiresAt) {
+                    state = State.Idle
+                    listOf(Effect.WindowExpired)
+                } else emptyList()
+            is State.Relaying ->
+                if (now >= s.pending.expiresAt) {
+                    state = State.Idle
+                    listOf(Effect.RelayDropped, Effect.WindowExpired)
+                } else emptyList()
+            is State.Idle -> emptyList()
+        }
+    }
+
+    /**
+     * Tests whether a message body is an exact trigger: the keyword alone,
+     * case-insensitive, with surrounding whitespace ignored (spec §3.6).
+     *
+     * @param body raw SMS body
+     * @return true if the body is exactly the trigger keyword
+     */
+    private fun isTrigger(body: String): Boolean =
+        body.trim().equals(config.triggerKeyword, ignoreCase = true)
+
+    companion object {
+        /** Default trigger keyword, per spec §5. */
+        const val DEFAULT_TRIGGER = "OTP"
+
+        /** Default window duration: 10 minutes, per spec §5. */
+        const val DEFAULT_WINDOW_MILLIS = 10 * 60 * 1000L
+
+        /** Interval between send retries after a failure, per spec §3.3. */
+        const val RETRY_INTERVAL_MILLIS = 60 * 1000L
+
+        /**
+         * Strict default OTP detection regex (spec §4.1): message must contain
+         * the standalone word "otp" (any case) and a standalone 4-8 digit number.
+         */
+        val DEFAULT_OTP_REGEX = Regex("(?i)(?=.*\\botp\\b)(?=.*\\b\\d{4,8}\\b).*")
+    }
+}

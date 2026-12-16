@@ -19,20 +19,40 @@ Key properties:
 - **Whitelist-gated** — only pre-configured phone numbers can trigger a relay. Messages from whitelisted numbers are treated as commands, never relayed themselves.
 - **Silent** — no confirmation or status SMSes are sent; no SMS balance is wasted.
 - **Strict OTP detection** — configurable regex, strict by default to avoid burning the relay window on junk.
+- **No internet permission** — SMS in, SMS out, nothing else. OTPs physically cannot leak to any server.
 
 For the complete behavioral specification, edge cases, and architecture, see [docs/spec.md](docs/spec.md).
 
 ## Installation
 
-> TODO: fill in exact steps once the first APK is built.
+The app is sideloaded (personal use only, not distributed via Play Store).
 
-Rough outline (personal sideloading — this app is not distributed via Play Store):
+### Install via wireless ADB (recommended)
 
-1. Build the debug APK (see below) or copy a released APK to the phone.
-2. Sideload it (`adb install` or transfer + tap to install; allow "install unknown apps" when prompted).
-3. On first launch, grant the requested permissions: SMS (receive/send), notifications.
-4. When prompted, exempt the app from battery optimization — required for reliable background operation.
-5. Open Settings in the app, add whitelisted numbers, and adjust the window duration if needed.
+This laptop's USB ports are power-only, so installation happens over WiFi. Phone and laptop must be on the same network.
+
+1. On the phone: enable **Developer options** (Settings → About phone → tap Build number 7 times), then enable **Wireless debugging** inside Developer options.
+2. On the phone: tap **Pair device with pairing code** — note the IP:port and 6-digit code.
+3. Pair and connect from the laptop:
+
+```bash
+export PATH="$HOME/Android/Sdk/platform-tools:$PATH"
+adb pair <phone-ip>:<pair-port>     # enter the pairing code when asked
+adb connect <phone-ip>:<connect-port>   # NOTE: the connect port differs from the pair port;
+                                        # it is shown on the main Wireless debugging screen
+adb install app/build/outputs/apk/debug/app-debug.apk
+```
+
+### Install manually
+
+Copy `app/build/outputs/apk/debug/app-debug.apk` to the phone (Drive, email, whatever works), tap it, and allow "install unknown apps" when prompted.
+
+### First-launch setup
+
+1. Grant the requested permissions: SMS (receive/send) and notifications.
+2. When prompted, exempt the app from battery optimization — required for reliable background operation; without it Android will eventually kill relays silently.
+3. In the **Settings** tab: add whitelisted numbers (the numbers family members will trigger from), adjust trigger keyword / window duration / OTP regex if needed.
+4. Test: send `OTP` from a whitelisted phone, watch the status line show the open window, then have any OTP SMS arrive within the window.
 
 ## Development
 
@@ -40,20 +60,32 @@ Rough outline (personal sideloading — this app is not distributed via Play Sto
 
 - Kotlin, native Android, Jetpack Compose UI
 - minSdk 31 (Android 12+), target Pixel / stock Android
-- Gradle (Kotlin DSL)
+- Gradle (Kotlin DSL) with the Gradle wrapper — nothing to install globally
 
-### Build
+### Toolchain setup (already done on this machine)
 
-> TODO: verify commands once the project is scaffolded.
+For reproduction on a fresh machine:
+
+- **JDK 21**: full JDK required (a JRE is not enough — Gradle needs `javac`). This machine uses a user-space Temurin JDK at `~/tools/jdk-21.0.13.1+2`, referenced from `org.gradle.java.home` in `gradle.properties`. Do not use the system JDK 25 — too new for the Android toolchain.
+- **Android SDK** at `~/Android/Sdk` with `platform-tools`, `platforms;android-35`, `build-tools;35.0.0`. The SDK path lives in `local.properties` (gitignored — each machine creates its own).
+
+### Build and test
 
 ```bash
+./gradlew test              # unit tests — relay state machine, OTP detection (22 tests)
 ./gradlew assembleDebug     # builds app/build/outputs/apk/debug/app-debug.apk
-./gradlew test              # unit tests (relay state machine, OTP detection)
-./gradlew installDebug      # install directly to a connected device via adb
+```
+
+With wireless ADB connected (see above), you can also:
+
+```bash
+adb install -r app/build/outputs/apk/debug/app-debug.apk   # install/reinstall
+adb logcat | grep -i smsrelay                              # watch logs during testing
 ```
 
 ### Notes for developers
 
-- The relay logic is implemented as a pure, testable state machine, independent of Android framework classes. See `docs/spec.md` for the state machine definition before modifying relay behavior.
+- The relay logic is implemented as a pure, testable state machine (`core/RelayEngine.kt`), independent of Android framework classes. See `docs/spec.md` §3 for the state machine definition before modifying relay behavior.
 - OTP detection is a configurable regex stored in settings; the strict default is `(?i)(?=.*\botp\b)(?=.*\b\d{4,8}\b).*`. Tune it against real samples before loosening.
-- Reliability depends on a foreground service + boot receiver. Do not remove the persistent notification — without it, Android will eventually kill or hibernate the app and relays will silently stop.
+- Reliability depends on the foreground service + boot receiver. Do not remove the persistent notification — without it, Android will eventually kill or hibernate the app and relays will silently stop.
+- For Maven people: Gradle is the only viable build system for Android (the Compose compiler is a Gradle-only plugin). Rough mapping — `dependencies {}` ≈ `<dependencies>`, `./gradlew test` ≈ `mvn test`, `./gradlew assembleDebug` ≈ `mvn package`, `gradle.properties` ≈ `settings.xml`/`-D` properties.
