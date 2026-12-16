@@ -1,0 +1,188 @@
+# smsrelay — Specification
+
+Version 1.0 — frozen 2026-12-16. Changes to behavior should be made here first.
+
+## 1. Purpose
+
+smsrelay is a personal-use Android app that relays specific incoming SMS messages (typically OTPs) to another phone number, on demand. The canonical use case: a family member is making an online purchase with the owner's credit card; the OTP arrives on the owner's phone; the family member triggers the relay by SMS and receives the OTP seconds later, without any manual action by the owner.
+
+Distribution is personal sideloading only. The app is not intended for the Play Store, and Google Play's SMS-permission policies are explicitly out of scope.
+
+## 2. Core concepts
+
+### 2.1 Pull model, not push
+
+The app does **not** continuously forward messages. Relaying happens only when explicitly requested by a whitelisted number via an SMS trigger. This is a security-critical design decision: the owner's incoming SMS stream is private by default, and exposure is limited to a single OTP message within a bounded time window.
+
+### 2.2 Passive observer
+
+The app listens to incoming SMS via the `SMS_RECEIVED` broadcast. It never intercepts, blocks, modifies, or deletes messages. All SMS continue to arrive normally in the user's chosen SMS app (e.g. Google Messages). The app is never the default SMS handler and requires no SMS-inbox read access.
+
+### 2.3 Relay window
+
+The central abstraction. A window is opened by a valid trigger and has:
+
+- **owner**: the phone number that triggered it (normalized form)
+- **expiry**: open time + configured duration (default 10 minutes)
+- **state**: open, or closed (by successful relay, expiry, or replacement)
+
+Only **one global window** exists at a time. A new valid trigger:
+
+- opens a window if none is open
+- **replaces** any currently open window: the new sender becomes the owner and the timer resets to the full duration
+
+### 2.4 One trigger, one relay
+
+A window closes permanently after exactly one successful relay. If the requester needs another OTP, they must send a fresh trigger. This bounds exposure per trigger to a single message.
+
+## 3. Detailed behavior
+
+### 3.1 Incoming SMS classification
+
+Every incoming SMS is evaluated in this exact order:
+
+1. **Is the sender whitelisted?**
+   - **Yes**, and the body (whitespace-trimmed, case-insensitive) exactly equals the trigger keyword (default `OTP`) → **trigger**: open/replace the relay window owned by this sender. The message is consumed as a command. No further processing.
+   - **Yes**, but any other content → **ignore entirely**. Messages from whitelisted numbers are never relayed under any circumstances (they are humans/commands, not OTP sources). This prevents the self-relay trap: e.g. the requester texting "call me at 5" during their own window must not consume it.
+   - **No** → continue to step 2.
+2. **Is a window currently open (not expired)?**
+   - **No** → ignore. No logging-worthy event, though it may be counted for diagnostics.
+   - **Yes** → continue to step 3.
+3. **Does the message match the OTP detection regex?**
+   - **No** → ignore; window stays open. Non-OTP messages never consume the window.
+   - **Yes** → **relay**: forward the message body **verbatim** via SMS to the window owner's number, then close the window.
+
+### 3.2 Forwarded message format
+
+- Verbatim body only. Nothing added, nothing removed — no sender prefix, no extracted code, no annotations.
+- Long messages are sent as multipart SMS (standard 160/70-char segmentation) so nothing is truncated.
+- Sent using the phone's **system default SMS SIM/subscription** (the relay phone is dual-SIM; no per-app SIM selection).
+
+### 3.3 Send failure handling
+
+If the forward SMS fails to send (no signal, no SMS balance, airplane mode):
+
+- Retry approximately once per minute for the remainder of the window.
+- If the window expires without a successful send, drop silently and record the failure in the in-app log.
+- The window does **not** close on a failed attempt — it closes only on success or expiry.
+
+### 3.4 Silence toward the requester
+
+The app sends **no** confirmation, acknowledgment, timeout, or error SMSes. The forwarded OTP itself is the only message the requester ever receives. Rationale: every SMS costs carrier balance, and the requester can simply re-trigger if nothing arrives.
+
+### 3.5 Phone number normalization
+
+Numbers are normalized before comparison so that whitelisted entries match regardless of format variations: country code prefixes (`+91...` vs `0...` vs bare 10-digit), spaces, dashes. Comparison uses trailing significant digits (last 10 digits for typical numbers). Whitelist entries are stored in normalized form.
+
+### 3.6 Edge cases summary
+
+| Scenario | Behavior |
+|---|---|
+| OTP arrives with no window open | Ignored |
+| Non-OTP SMS arrives during open window | Ignored; window stays open |
+| Whitelisted sender sends non-trigger text | Ignored always, even during window |
+| Same person re-triggers during their own window | Timer resets to full duration |
+| Different whitelisted person triggers during open window | Window retargets to the new owner, timer resets |
+| Multiple OTP-ish SMS arrive in one window | First one is relayed; window closes; rest ignored |
+| Trigger keyword with extra whitespace / different case (`" otp "`, `"Otp"`) | Valid trigger (trimmed, case-insensitive) |
+| Trigger keyword embedded in a longer message (`"send otp pls"`) | **Not** a trigger — exact match only |
+| Phone reboots | Service auto-restarts via boot receiver; any open window is restored if unexpired, or discarded if past expiry |
+| Forward send fails | Retry ~1/min until window expiry, then drop + log |
+
+## 4. OTP detection
+
+### 4.1 Default regex
+
+```
+(?i)(?=.*\botp\b)(?=.*\b\d{4,8}\b).*
+```
+
+Semantics: the message must contain the standalone word "OTP" (any case) **and** at least one standalone 4–8 digit number, in any order.
+
+### 4.2 Rationale
+
+Validated against real HDFC Bank card OTP samples:
+
+```
+OTP is 049518 for txn of INR 212.00 at Swiggy Inst on HDFC Bank card ending 8089. Valid till 06:45. ...
+```
+
+Such messages contain multiple digit groups — amount digits, the 4-digit card fragment, time digits — so naive digit-count heuristics are unreliable for *extraction*. However, since forwarding is verbatim, extraction is never needed; detection is classification only.
+
+The strict bias is deliberate:
+
+- **False negative** (real OTP not detected): costs the requester one re-trigger. Cheap.
+- **False positive** (junk detected as OTP): consumes the window and forwards a useless or private message. Expensive and potentially privacy-leaking.
+
+Known limitation: services that use phrases like "verification code" without the literal word "OTP" will not match the default. The regex is user-editable in settings for exactly this reason; a wider variant is `(?i)(?=.*\b(otp|verification|passcode)\b)(?=.*\b\d{4,8}\b).*`.
+
+### 4.3 Configurability
+
+The detection regex is a plain user-editable settings field. Invalid regex input must be rejected with validation feedback (never crash the receiver path). Changing the regex requires no rebuild.
+
+## 5. Settings (in-app, single screen)
+
+| Setting | Default | Notes |
+|---|---|---|
+| Whitelisted numbers | empty | Add/remove list. Normalized on save. Empty whitelist = app relays nothing, ever. |
+| Trigger keyword | `OTP` | Exact-match, case-insensitive, trimmed. |
+| Window duration | 10 minutes | |
+| OTP detection regex | see §4.1 | Advanced field, validated on input |
+| Service enabled | on | Master toggle for the relay service |
+
+The screen also shows current status at a glance: whether the service is running and whether a window is currently open (and when it expires).
+
+## 6. Architecture & tech choices
+
+### 6.1 Stack
+
+- **Language: Kotlin.** Scala-on-Android was considered and rejected: the tooling (sbt-android, Gradle integration) is effectively unmaintained, and for a small utility app the build pain vastly outweighs any benefit.
+- **UI: Jetpack Compose** — single settings screen, no complex navigation.
+- **minSdk 31 (Android 12)**, targeting Pixel / stock Android. Chinese-OEM-specific reliability workarounds (autostart permission etc.) are out of scope.
+- **Persistence:** Room or DataStore for settings; simple persistence of the active window so it survives process death and reboots.
+- **Build:** Gradle Kotlin DSL. Personal debug-APK sideloading; no signing infrastructure beyond the default debug key for now.
+
+### 6.2 Components
+
+1. **SmsReceiver** (manifest-registered `BroadcastReceiver` for `SMS_RECEIVED`): extracts sender + body, hands off to the relay engine. `SMS_RECEIVED` is on Android's implicit-broadcast exemption list, so this fires even when the app process is cold.
+2. **RelayEngine** (pure Kotlin, no Android dependencies): the state machine implementing §3.1 and window lifecycle. Unit-testable in isolation — this is where all behavioral tests live.
+3. **RelayService** (foreground service): owns the persistent low-importance notification ("SMS Relay active"), keeps the process alive, schedules retries for failed sends and window expirations.
+4. **BootReceiver** (`BOOT_COMPLETED`): restarts the foreground service after reboot.
+5. **SmsSender**: wraps `SmsManager`, uses the system default SMS subscription, handles multipart, reports success/failure callbacks to the engine.
+6. **Settings UI** (Compose): the single screen from §5.
+7. **Relay log** (in-app only): minimal diagnostic record of events (window opened/closed, relay success/failure) for troubleshooting "why didn't it forward". Never leaves the device.
+
+### 6.3 Reliability model
+
+The foreground service with persistent notification is the backbone. Without it, Android 12+ will eventually kill the process or hibernate the app (revoking permissions after months of disuse), and relays would silently stop. The persistent notification is a deliberate, accepted cost.
+
+Additionally, on first launch the app prompts for:
+
+- `RECEIVE_SMS` — receive incoming SMS broadcasts
+- `SEND_SMS` — send forwarded messages
+- `POST_NOTIFICATIONS` — foreground service notification
+- Battery optimization exemption (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` intent)
+
+Notably **not required**: `READ_SMS` — the app never reads the SMS inbox, only live broadcasts.
+
+### 6.4 Security & privacy posture
+
+- Threat model: an attacker would need to (a) know a whitelisted number, (b) spoof SMS sender as that number, and (c) time it within a window containing an OTP. SMS sender spoofing is non-trivial on modern carrier networks; risk accepted for personal use.
+- No network access. The app requires **no INTERNET permission** — SMS in, SMS out, nothing else. This is a deliberate hardening property: relayed OTPs cannot leak to any server.
+- No analytics, no crash reporting services, no third-party SDKs beyond AndroidX/Kotlin essentials.
+
+## 7. Explicitly out of scope
+
+- Confirmation/status SMSes to requesters
+- Relaying via Telegram/webhook/email or any data channel
+- Multiple simultaneous windows or per-sender windows
+- Play Store distribution and its SMS-permission policy compliance
+- SIM selection UI (system default SMS SIM is always used)
+- Encryption (SMS is plaintext by nature)
+- Relay history viewer beyond a minimal diagnostic log
+- iOS / cross-platform
+
+## 8. Testing strategy
+
+- **Unit tests** for `RelayEngine`: the full classification matrix of §3.1/§3.6, window replacement, expiry, one-shot close, retry-until-expiry. Also regex detection tests against real (redacted) OTP samples and near-miss negatives.
+- **Manual verification** on the target device: end-to-end trigger → OTP → relay, reboot survival, battery-optimization behavior.
