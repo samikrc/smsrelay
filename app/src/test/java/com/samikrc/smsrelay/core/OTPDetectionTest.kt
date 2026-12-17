@@ -9,7 +9,7 @@ import org.junit.Test
  * samples (spec §4). Documents both what must match and the known-miss cases
  * accepted by the strict-bias design.
  */
-class OtpDetectionTest {
+class OTPDetectionTest {
 
     private val regex = RelayEngine.DEFAULT_OTP_REGEX
 

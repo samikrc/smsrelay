@@ -66,13 +66,13 @@ Copy `app/build/outputs/apk/debug/app-debug.apk` to the phone (Drive, email, wha
 
 For reproduction on a fresh machine:
 
-- **JDK 21**: full JDK required (a JRE is not enough — Gradle needs `javac`). This machine uses a user-space Temurin JDK at `~/tools/jdk-21.0.13.1+2`, referenced from `org.gradle.java.home` in `gradle.properties`. Do not use the system JDK 25 — too new for the Android toolchain.
+- **JDK 21**: full JDK required (a JRE is not enough — Gradle needs `javac`). This machine uses a user-space Temurin JDK at `~/tools/jdk-21.0.13.1+2`, referenced from `org.gradle.java.home` in `~/.gradle/gradle.properties` (machine-local, deliberately not committed). Do not use the system JDK 25 — too new for the Android toolchain.
 - **Android SDK** at `~/Android/Sdk` with `platform-tools`, `platforms;android-35`, `build-tools;35.0.0`. The SDK path lives in `local.properties` (gitignored — each machine creates its own).
 
 ### Build and test
 
 ```bash
-./gradlew test              # unit tests — relay state machine, OTP detection (22 tests)
+./gradlew test              # unit tests — relay state machine, OTP detection, settings validation
 ./gradlew assembleDebug     # builds app/build/outputs/apk/debug/app-debug.apk
 ```
 

@@ -41,7 +41,7 @@
         <!-- Passive SMS listener. SMS_RECEIVED is exempt from implicit-broadcast
              restrictions, so this fires even when the process is cold. -->
         <receiver
-            android:name=".SmsReceiver"
+            android:name=".SMSReceiver"
             android:exported="true"
             android:permission="android.permission.BROADCAST_SMS">
             <intent-filter>

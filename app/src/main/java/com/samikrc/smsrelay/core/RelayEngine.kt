@@ -94,6 +94,12 @@ class RelayEngine(
         /** A window was opened or replaced by a valid trigger. Informational — log/persist. */
         data object WindowOpened : Effect
 
+        /**
+         * The owner re-triggered while their OTP was in flight; the retry deadline
+         * was extended and the pending relay kept. Informational.
+         */
+        data object WindowExtended : Effect
+
         /** The relay SMS was sent successfully and the window closed. Informational. */
         data object WindowClosedByRelay : Effect
 
@@ -114,6 +120,9 @@ class RelayEngine(
         /** Valid trigger; window opened or replaced. */
         TRIGGER_ACCEPTED,
 
+        /** Valid trigger from the in-flight relay's owner; retry deadline extended. */
+        TRIGGER_EXTENDED,
+
         /** Non-whitelisted sender and no window open; nothing happened. */
         IGNORED_NOT_WHITELISTED_NO_WINDOW,
 
@@ -126,8 +135,8 @@ class RelayEngine(
         /** OTP-ish message arrived while another relay is pending; first match wins. */
         IGNORED_OTP_WHILE_RELAYING,
 
-        /** Window had already expired when the message arrived. */
-        IGNORED_WINDOW_EXPIRED,
+        /** Trigger from a whitelisted number that does not own the in-flight relay. */
+        IGNORED_TRIGGER_WHILE_RELAYING,
 
         /** Message matched the OTP regex during an open window; relay started. */
         OTP_MATCHED_RELAYING,
@@ -165,9 +174,10 @@ class RelayEngine(
 
     /**
      * Processes one incoming SMS according to the classification pipeline of
-     * spec §3.1: whitelisted trigger -> open/replace window; whitelisted
-     * non-trigger -> ignore; non-whitelisted during open window + OTP match ->
-     * relay; everything else -> ignore.
+     * spec §3.1: whitelisted trigger -> open/replace window (or extend the
+     * deadline of an in-flight relay); whitelisted non-trigger -> ignore;
+     * non-whitelisted during open window + OTP match -> relay; everything else
+     * -> ignore.
      *
      * @param sender originating number or alphanumeric sender ID as received
      * @param body full message body
@@ -179,8 +189,23 @@ class RelayEngine(
 
         if (PhoneNumber.matchesAny(sender, config.whitelist)) {
             if (isTrigger(body)) {
+                val owner = PhoneNumber.normalize(sender)
+                val inFlight = (state as? State.Relaying)?.pending
+                if (inFlight != null) {
+                    // A relay is already sending: never discard the captured OTP
+                    // (spec §2.3). The owner may extend its retry deadline; anyone
+                    // else waits until it resolves.
+                    return if (PhoneNumber.matches(owner, inFlight.owner)) {
+                        state = State.Relaying(
+                            inFlight.copy(expiresAt = now + config.windowDurationMillis),
+                        )
+                        Result(Outcome.TRIGGER_EXTENDED, expiryEffects + Effect.WindowExtended)
+                    } else {
+                        Result(Outcome.IGNORED_TRIGGER_WHILE_RELAYING, expiryEffects)
+                    }
+                }
                 val window = Window(
-                    owner = PhoneNumber.normalize(sender),
+                    owner = owner,
                     expiresAt = now + config.windowDurationMillis,
                 )
                 state = State.WindowOpen(window)
@@ -245,6 +270,40 @@ class RelayEngine(
         }
         state = State.Relaying(pending.copy(attempts = pending.attempts + 1))
         return listOf(Effect.RetryScheduled)
+    }
+
+    /**
+     * Records that one more send attempt is starting for the pending relay.
+     *
+     * Called by the caller immediately before re-sending, so [PendingRelay.attempts]
+     * counts every attempt rather than only the reported failures — the in-app
+     * status line shows it. Bookkeeping only; no state transition.
+     */
+    fun onSendAttempt() {
+        val pending = (state as? State.Relaying)?.pending ?: return
+        state = State.Relaying(pending.copy(attempts = pending.attempts + 1))
+    }
+
+    /**
+     * Abandons all relay state when the user disables the service (spec §5).
+     *
+     * A disabled service must not deliver an OTP, even one captured before the
+     * toggle was flipped, so the window and any pending relay are dropped without
+     * sending.
+     *
+     * @return [Effect.RelayDropped] + [Effect.WindowExpired] if a relay was
+     *         pending, [Effect.WindowExpired] for an open window, empty if idle
+     */
+    fun onServiceDisabled(): List<Effect> = when (state) {
+        is State.WindowOpen -> {
+            state = State.Idle
+            listOf(Effect.WindowExpired)
+        }
+        is State.Relaying -> {
+            state = State.Idle
+            listOf(Effect.RelayDropped, Effect.WindowExpired)
+        }
+        is State.Idle -> emptyList()
     }
 
     /**

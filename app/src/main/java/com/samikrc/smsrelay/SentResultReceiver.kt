@@ -7,7 +7,7 @@ import android.content.Intent
 import android.telephony.SmsManager
 
 /**
- * Receives per-part SMS send results produced by [SmsSender]'s PendingIntents.
+ * Receives per-part SMS send results produced by [SMSSender]'s PendingIntents.
  *
  * Each multipart segment reports independently; this receiver forwards every
  * result to [RelayController], which aggregates them into one verdict per
@@ -24,14 +24,14 @@ class SentResultReceiver : BroadcastReceiver() {
      * [SmsManager] RESULT_ERROR_* constants) is treated as failure.
      *
      * @param context receiver context
-     * @param intent must carry [SmsSender.EXTRA_TOKEN], [SmsSender.EXTRA_PART]
-     *        and [SmsSender.EXTRA_PART_COUNT]; malformed intents are dropped
+     * @param intent must carry [SMSSender.EXTRA_TOKEN], [SMSSender.EXTRA_PART]
+     *        and [SMSSender.EXTRA_PART_COUNT]; malformed intents are dropped
      */
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != SmsSender.ACTION_SENT) return
-        val token = intent.getStringExtra(SmsSender.EXTRA_TOKEN) ?: return
-        val part = intent.getIntExtra(SmsSender.EXTRA_PART, -1)
-        val partCount = intent.getIntExtra(SmsSender.EXTRA_PART_COUNT, -1)
+        if (intent.action != SMSSender.ACTION_SENT) return
+        val token = intent.getStringExtra(SMSSender.EXTRA_TOKEN) ?: return
+        val part = intent.getIntExtra(SMSSender.EXTRA_PART, -1)
+        val partCount = intent.getIntExtra(SMSSender.EXTRA_PART_COUNT, -1)
         if (part < 0 || partCount <= 0) return
 
         val success = resultCode == Activity.RESULT_OK

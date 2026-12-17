@@ -14,7 +14,7 @@ import android.telephony.SmsManager
  * delivered back through [SentResultReceiver] so the controller can tell real
  * failures (no signal/balance) apart from success.
  */
-object SmsSender {
+object SMSSender {
 
     /** Broadcast action used for per-part send results. Internal to the app. */
     const val ACTION_SENT = "com.samikrc.smsrelay.SMS_SENT"
@@ -51,6 +51,10 @@ object SmsSender {
                 .putExtra(EXTRA_TOKEN, token)
                 .putExtra(EXTRA_PART, index)
                 .putExtra(EXTRA_PART_COUNT, parts.size)
+            // Mutability is a deliberate trade-off: FLAG_IMMUTABLE is the usual
+            // recommendation, but sent-intent handling varies across telephony
+            // stacks. Containment comes from the explicit action, setPackage and the
+            // non-exported SentResultReceiver — nothing outside the app can retarget it.
             PendingIntent.getBroadcast(
                 context,
                 (token + index).hashCode(),

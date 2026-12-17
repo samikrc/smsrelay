@@ -31,6 +31,17 @@ Only **one global window** exists at a time. A new valid trigger:
 - opens a window if none is open
 - **replaces** any currently open window: the new sender becomes the owner and the timer resets to the full duration
 
+A trigger that arrives while an OTP is **already in flight** (the relay has
+started sending) is handled differently, because the OTP has already been
+captured and discarding the pending relay would silently lose it:
+
+- from the **same owner**: the retry deadline is extended to `now + duration`.
+  The requester gets the "keep trying" semantics of a re-trigger without
+  losing the message already captured.
+- from a **different** whitelisted number: ignored. The in-flight relay owns
+  the window until it resolves (success or expiry); the other requester can
+  trigger again afterwards.
+
 ### 2.4 One trigger, one relay
 
 A window closes permanently after exactly one successful relay. If the requester needs another OTP, they must send a fresh trigger. This bounds exposure per trigger to a single message.
@@ -42,7 +53,12 @@ A window closes permanently after exactly one successful relay. If the requester
 Every incoming SMS is evaluated in this exact order:
 
 1. **Is the sender whitelisted?**
-   - **Yes**, and the body (whitespace-trimmed, case-insensitive) exactly equals the trigger keyword (default `OTP`) → **trigger**: open/replace the relay window owned by this sender. The message is consumed as a command. No further processing.
+   - **Yes**, and the body (whitespace-trimmed, case-insensitive) exactly equals the trigger keyword (default `OTP`) → **trigger**:
+     - if no relay is in flight → open/replace the relay window owned by this sender;
+     - if a relay is in flight and this sender owns it → extend the retry deadline (§2.3);
+     - if a relay is in flight and another number owns it → ignore.
+
+     The message is consumed as a command either way. No further processing.
    - **Yes**, but any other content → **ignore entirely**. Messages from whitelisted numbers are never relayed under any circumstances (they are humans/commands, not OTP sources). This prevents the self-relay trap: e.g. the requester texting "call me at 5" during their own window must not consume it.
    - **No** → continue to step 2.
 2. **Is a window currently open (not expired)?**
@@ -82,7 +98,10 @@ Numbers are normalized before comparison so that whitelisted entries match regar
 | Non-OTP SMS arrives during open window | Ignored; window stays open |
 | Whitelisted sender sends non-trigger text | Ignored always, even during window |
 | Same person re-triggers during their own window | Timer resets to full duration |
+| Same person re-triggers while their OTP is in flight | Retry deadline extended; the captured OTP is not discarded |
+| Different whitelisted person triggers while an OTP is in flight | Ignored; the in-flight relay owns the window until it resolves |
 | Different whitelisted person triggers during open window | Window retargets to the new owner, timer resets |
+| Service disabled while a window is open or a relay is pending | Window closed, pending relay dropped and logged; no further send attempts |
 | Multiple OTP-ish SMS arrive in one window | First one is relayed; window closes; rest ignored |
 | Trigger keyword with extra whitespace / different case (`" otp "`, `"Otp"`) | Valid trigger (trimmed, case-insensitive) |
 | Trigger keyword embedded in a longer message (`"send otp pls"`) | **Not** a trigger — exact match only |
@@ -120,6 +139,10 @@ Known limitation: services that use phrases like "verification code" without the
 
 The detection regex is a plain user-editable settings field. Invalid regex input must be rejected with validation feedback (never crash the receiver path). Changing the regex requires no rebuild.
 
+A **blank** pattern is treated as invalid, not as a valid empty regex: an empty
+pattern matches every message, which would silently invert the strict-detection
+bias of §4.2 (any message arriving during a window would be relayed).
+
 ## 5. Settings (in-app, single screen)
 
 | Setting | Default | Notes |
@@ -128,7 +151,7 @@ The detection regex is a plain user-editable settings field. Invalid regex input
 | Trigger keyword | `OTP` | Exact-match, case-insensitive, trimmed. |
 | Window duration | 10 minutes | |
 | OTP detection regex | see §4.1 | Advanced field, validated on input |
-| Service enabled | on | Master toggle for the relay service |
+| Service enabled | on | Master toggle for the relay service. Turning it off stops the foreground service and closes any open window, dropping a pending relay (logged; no further send attempts). |
 
 The screen also shows current status at a glance: whether the service is running and whether a window is currently open (and when it expires).
 
@@ -144,14 +167,14 @@ The screen also shows current status at a glance: whether the service is running
 
 ### 6.2 Components
 
-1. **SmsReceiver** (manifest-registered `BroadcastReceiver` for `SMS_RECEIVED`): extracts sender + body, hands off to the relay engine. `SMS_RECEIVED` is on Android's implicit-broadcast exemption list, so this fires even when the app process is cold.
+1. **SMSReceiver** (manifest-registered `BroadcastReceiver` for `SMS_RECEIVED`): extracts sender + body, hands off to the relay engine. `SMS_RECEIVED` is on Android's implicit-broadcast exemption list, so this fires even when the app process is cold.
 2. **RelayEngine** (pure Kotlin, no Android dependencies): the state machine implementing §3.1 and window lifecycle. Unit-testable in isolation — this is where all behavioral tests live.
 3. **RelayService** (foreground service): owns the persistent low-importance notification ("SMS Relay active"), keeps the process alive, schedules retries for failed sends and window expirations.
 4. **BootReceiver** (`BOOT_COMPLETED`): restarts the foreground service after reboot.
-5. **SmsSender**: wraps `SmsManager`, uses the system default SMS subscription, handles multipart, reports success/failure callbacks to the engine.
+5. **SMSSender**: wraps `SmsManager`, uses the system default SMS subscription, handles multipart, reports success/failure callbacks to the engine.
 6. **Settings UI** (Compose): the single screen from §5.
 7. **Relay log** (in-app only): minimal diagnostic record of events (window opened/closed, relay success/failure) for troubleshooting "why didn't it forward". Never leaves the device.
-8. **Relay history** (in-app only, user-facing): record of recently relayed SMS — timestamp, recipient, original sender, verbatim body, and outcome (sent / failed / dropped). Displayed in a History tab with a button that clears all entries older than 7 days. Never leaves the device. Entries are stored as JSON-lines in internal storage; volume is trivially low for personal use. Privacy note: bodies include live-at-the-time OTP codes, accepted because OTPs expire in minutes, storage is on-device only, and the app has no network access.
+8. **Relay history** (in-app only, user-facing): record of recently relayed SMS — timestamp, recipient, original sender, verbatim body, and final outcome (**sent** or **dropped**; intermediate send failures live in the diagnostic log, since a relay can be retried many times before it resolves). Displayed in a History tab with a button that clears all entries older than 7 days. Never leaves the device. Entries are stored as JSON-lines in internal storage; volume is trivially low for personal use. Privacy note: bodies include live-at-the-time OTP codes, accepted because OTPs expire in minutes, storage is on-device only, and the app has no network access.
 
 ### 6.3 Reliability model
 
@@ -185,5 +208,5 @@ Notably **not required**: `READ_SMS` — the app never reads the SMS inbox, only
 
 ## 8. Testing strategy
 
-- **Unit tests** for `RelayEngine`: the full classification matrix of §3.1/§3.6, window replacement, expiry, one-shot close, retry-until-expiry. Also regex detection tests against real (redacted) OTP samples and near-miss negatives.
+- **Unit tests** for `RelayEngine`: the full classification matrix of §3.1/§3.6, window replacement, expiry, one-shot close, retry-until-expiry, trigger-while-relaying (§2.3) and service-disable teardown. Also regex detection tests against real (redacted) OTP samples and near-miss negatives, and settings tests for the blank/invalid regex rejection of §4.3.
 - **Manual verification** on the target device: end-to-end trigger → OTP → relay, reboot survival, battery-optimization behavior.

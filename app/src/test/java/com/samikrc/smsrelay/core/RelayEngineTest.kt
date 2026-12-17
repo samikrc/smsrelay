@@ -205,4 +205,77 @@ class RelayEngineTest {
         assertTrue(PhoneNumber.matches("9876543210", "+91-9876543210"))
         assertTrue(!PhoneNumber.matches("9876543210", "9876543211"))
     }
+
+    @Test
+    fun `same owner re-trigger during relay extends deadline and keeps the captured otp`() {
+        val e = engine()
+        e.onSmsReceived(wife, "OTP", now = 0)
+        e.onSmsReceived(bank, otpSms, now = 1000)
+        val r = e.onSmsReceived(wife, "otp", now = 2 * 60 * 1000L)
+        assertEquals(Outcome.TRIGGER_EXTENDED, r.outcome)
+        assertTrue(r.effects.contains(Effect.WindowExtended))
+        val s = e.state as State.Relaying
+        assertEquals(otpSms, s.pending.body)
+        assertEquals(2 * 60 * 1000L + 10 * 60 * 1000L, s.pending.expiresAt)
+    }
+
+    @Test
+    fun `trigger from another whitelisted number during relay is ignored`() {
+        val kid = "+919123456789"
+        val e = engine(whitelist = setOf(wife, kid))
+        e.onSmsReceived(wife, "OTP", now = 0)
+        e.onSmsReceived(bank, otpSms, now = 1000)
+        val r = e.onSmsReceived(kid, "OTP", now = 2000)
+        assertEquals(Outcome.IGNORED_TRIGGER_WHILE_RELAYING, r.outcome)
+        val s = e.state as State.Relaying
+        assertEquals(wifeNormalized, s.pending.owner)
+        assertEquals(otpSms, s.pending.body)
+    }
+
+    @Test
+    fun `send attempt counter increments without discarding the pending relay`() {
+        val e = engine()
+        e.onSmsReceived(wife, "OTP", now = 0)
+        e.onSmsReceived(bank, otpSms, now = 1000)
+        e.onSendAttempt()
+        val s = e.state as State.Relaying
+        assertEquals(1, s.pending.attempts)
+        assertEquals(otpSms, s.pending.body)
+    }
+
+    @Test
+    fun `disabling the service drops a pending relay`() {
+        val e = engine()
+        e.onSmsReceived(wife, "OTP", now = 0)
+        e.onSmsReceived(bank, otpSms, now = 1000)
+        val effects = e.onServiceDisabled()
+        assertTrue(effects.contains(Effect.RelayDropped))
+        assertTrue(effects.contains(Effect.WindowExpired))
+        assertEquals(State.Idle, e.state)
+    }
+
+    @Test
+    fun `disabling the service closes an open window`() {
+        val e = engine()
+        e.onSmsReceived(wife, "OTP", now = 0)
+        val effects = e.onServiceDisabled()
+        assertTrue(effects.contains(Effect.WindowExpired))
+        assertEquals(State.Idle, e.state)
+    }
+
+    @Test
+    fun `disabling an idle service is a no-op`() {
+        val e = engine()
+        assertTrue(e.onServiceDisabled().isEmpty())
+        assertEquals(State.Idle, e.state)
+    }
+
+    @Test
+    fun `restore keeps an unexpired pending relay so it can be re-sent`() {
+        val e = engine()
+        val pending = RelayEngine.PendingRelay(wifeNormalized, expiresAt = 5000, body = otpSms)
+        e.restore(State.Relaying(pending), now = 1000)
+        val s = e.state as State.Relaying
+        assertEquals(otpSms, s.pending.body)
+    }
 }

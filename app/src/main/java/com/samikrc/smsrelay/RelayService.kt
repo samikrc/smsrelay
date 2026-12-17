@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.IBinder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -31,9 +32,15 @@ import kotlinx.coroutines.launch
 class RelayService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var watchdog: Job? = null
 
     /**
      * Transitions to foreground, restores state, and starts the watchdog loop.
+     *
+     * Every `startForegroundService` call lands here, so both the loop and the
+     * restore are made idempotent: a repeated start must not add a second timer.
+     * If the master toggle is off (a boot-time start cannot check it) the service
+     * stops itself rather than idling behind a misleading notification.
      *
      * @param intent unused; the service has no commands
      * @param flags unused
@@ -44,10 +51,13 @@ class RelayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundWithNotification()
         RelayController.instance.restoreIfNeeded(applicationContext)
-        scope.launch {
-            while (isActive) {
-                delay(WATCHDOG_INTERVAL_MILLIS)
-                RelayController.instance.tick(applicationContext)
+        stopIfDisabled()
+        if (watchdog?.isActive != true) {
+            watchdog = scope.launch {
+                while (isActive) {
+                    delay(WATCHDOG_INTERVAL_MILLIS)
+                    RelayController.instance.tick(applicationContext)
+                }
             }
         }
         return START_STICKY
@@ -63,8 +73,21 @@ class RelayService : Service() {
 
     /** Cancels the watchdog coroutine scope when the service is destroyed. */
     override fun onDestroy() {
+        watchdog?.cancel()
         scope.cancel()
         super.onDestroy()
+    }
+
+    /**
+     * Stops the service when the master toggle is off.
+     *
+     * Reads settings asynchronously because boot-time starts cannot check the
+     * toggle before [onStartCommand] returns.
+     */
+    private fun stopIfDisabled() {
+        scope.launch {
+            if (!SettingsRepository(applicationContext).current().serviceEnabled) stopSelf()
+        }
     }
 
     private fun startForegroundWithNotification() {
@@ -108,18 +131,26 @@ class RelayService : Service() {
         private const val WATCHDOG_INTERVAL_MILLIS = 60 * 1000L
 
         /**
-         * Starts the service if settings say it should run.
+         * Starts the service.
          *
          * Safe to call redundantly — starting an already-running foreground
-         * service is cheap — but honors the user's master toggle when it can.
-         * Boot-time callers cannot suspend to read settings, so they start the
-         * service unconditionally; a disabled service simply idles because the
-         * controller also checks the toggle per SMS.
+         * service is cheap, and [onStartCommand] keeps itself idempotent. Boot-time
+         * callers cannot suspend to read settings, so they start unconditionally;
+         * a disabled service stops itself right after.
          *
          * @param context any context
          */
         fun start(context: Context) {
             context.startForegroundService(Intent(context, RelayService::class.java))
+        }
+
+        /**
+         * Stops the service, removing its persistent notification (spec §5).
+         *
+         * @param context any context
+         */
+        fun stop(context: Context) {
+            context.stopService(Intent(context, RelayService::class.java))
         }
     }
 }

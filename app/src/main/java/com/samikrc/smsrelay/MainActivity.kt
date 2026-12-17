@@ -130,11 +130,12 @@ fun RelayApp(repo: SettingsRepository) {
 fun SettingsTab(repo: SettingsRepository) {
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
-    var settings by remember { mutableStateOf(Settings()) }
+    var loaded by remember { mutableStateOf<Settings?>(null) }
     var regexError by remember { mutableStateOf(false) }
+    val settings = loaded ?: Settings()
 
     LaunchedEffect(Unit) {
-        repo.settings.collectLatest { settings = it }
+        repo.settings.collectLatest { loaded = it }
     }
 
     PermissionOnboarding()
@@ -153,7 +154,12 @@ fun SettingsTab(repo: SettingsRepository) {
                 onCheckedChange = { enabled ->
                     scope.launch {
                         repo.setServiceEnabled(enabled)
-                        if (enabled) RelayService.start(context)
+                        if (enabled) {
+                            RelayService.start(context)
+                        } else {
+                            RelayController.instance.onServiceDisabled(context)
+                            RelayService.stop(context)
+                        }
                     }
                 },
             )
@@ -188,7 +194,10 @@ fun SettingsTab(repo: SettingsRepository) {
 
         HorizontalDivider()
         Text("Trigger keyword", style = MaterialTheme.typography.titleMedium)
-        var keyword by remember(settings.triggerKeyword) { mutableStateOf(settings.triggerKeyword) }
+        // Keyed on "settings loaded" rather than on the stored value: keying on the
+        // value would reset the field mid-edit every time the user's own keystroke
+        // is persisted (the stored form is trimmed, so typing "OTP please" broke).
+        var keyword by remember(loaded != null) { mutableStateOf(settings.triggerKeyword) }
         OutlinedTextField(
             value = keyword,
             onValueChange = {
@@ -200,7 +209,7 @@ fun SettingsTab(repo: SettingsRepository) {
         )
 
         Text("Window duration (minutes)", style = MaterialTheme.typography.titleMedium)
-        var minutes by remember(settings.windowDurationMillis) {
+        var minutes by remember(loaded != null) {
             mutableStateOf((settings.windowDurationMillis / 60000).toString())
         }
         OutlinedTextField(
@@ -216,12 +225,14 @@ fun SettingsTab(repo: SettingsRepository) {
         )
 
         Text("OTP detection regex", style = MaterialTheme.typography.titleMedium)
-        var regex by remember(settings.otpRegexPattern) { mutableStateOf(settings.otpRegexPattern) }
+        var regex by remember(loaded != null) { mutableStateOf(settings.otpRegexPattern) }
         OutlinedTextField(
             value = regex,
             onValueChange = {
                 regex = it
-                val valid = runCatching { Regex(it) }.isSuccess
+                // Blank is invalid, not a harmless empty pattern: "" matches every
+                // message and would relay whatever arrives during a window (spec §4.3).
+                val valid = it.isNotBlank() && runCatching { Regex(it) }.isSuccess
                 regexError = !valid
                 if (valid) scope.launch { repo.setOtpRegex(it) }
             },

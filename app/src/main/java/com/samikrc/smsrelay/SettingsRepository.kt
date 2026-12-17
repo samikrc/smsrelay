@@ -35,15 +35,22 @@ data class Settings(
     /**
      * Compiles the user's regex pattern defensively.
      *
-     * @return the compiled [Regex], or null if the pattern is invalid
+     * A blank pattern is rejected as if it were invalid: an empty regex matches
+     * every message, which would invert the strict-detection bias of spec §4.2.
+     *
+     * @return the compiled [Regex], or null if the pattern is blank or invalid
      */
-    fun otpRegexOrNull(): Regex? = runCatching { Regex(otpRegexPattern) }.getOrNull()
+    fun otpRegexOrNull(): Regex? {
+        if (otpRegexPattern.isBlank()) return null
+        return runCatching { Regex(otpRegexPattern) }.getOrNull()
+    }
 
     /**
      * Builds an engine configuration from these settings.
      *
-     * @return the engine config, or null if the stored regex fails to compile —
-     *         callers must treat null as "relaying impossible" rather than crash
+     * @return the engine config, or null if the stored regex is blank or fails to
+     *         compile — callers must treat null as "relaying impossible" rather
+     *         than crash
      */
     fun toEngineConfig(): RelayEngine.Config? {
         val regex = otpRegexOrNull() ?: return null
@@ -138,7 +145,7 @@ class SettingsRepository(private val context: Context) {
 
     /**
      * Updates the OTP detection regex pattern. Callers should validate the
-     * pattern compiles before saving; an invalid stored pattern disables
+     * pattern compiles before saving; a blank or invalid stored pattern disables
      * relaying rather than crashing the receiver path (spec §4.3).
      *
      * @param pattern new regex pattern string

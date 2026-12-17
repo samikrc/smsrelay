@@ -17,7 +17,7 @@ import android.provider.Telephony
  * The receiver does no real work itself beyond extracting the message; all
  * processing is delegated to [RelayController].
  */
-class SmsReceiver : BroadcastReceiver() {
+class SMSReceiver : BroadcastReceiver() {
 
     /**
      * Extracts sender and concatenated body from the SMS_RECEIVED broadcast and
@@ -26,6 +26,10 @@ class SmsReceiver : BroadcastReceiver() {
      * Multipart messages arrive as multiple PDUs in one broadcast;
      * [Telephony.Sms.Intents.getMessagesFromIntent] already reassembles them
      * per-sender, so concatenating the bodies yields the full text.
+     *
+     * The handoff is asynchronous (settings read, disk writes, SMS send), so it is
+     * kept alive with `goAsync()`: returning from `onReceive` without it lets the
+     * system reclaim a cold-started process mid-relay and silently drop the OTP.
      *
      * @param context receiver context, may be short-lived — only used to reach
      *        the application context
@@ -40,6 +44,9 @@ class SmsReceiver : BroadcastReceiver() {
         val body = messages.joinToString(separator = "") { it.messageBody ?: "" }
         if (body.isEmpty()) return
 
-        RelayController.instance.onSmsReceived(context.applicationContext, sender, body)
+        val pending = goAsync()
+        RelayController.instance.onSmsReceived(context.applicationContext, sender, body) {
+            pending.finish()
+        }
     }
 }

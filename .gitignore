@@ -2,6 +2,7 @@
 build/
 */build/
 .gradle/
+.kotlin/
 
 # Local machine config — SDK paths, never commit
 local.properties

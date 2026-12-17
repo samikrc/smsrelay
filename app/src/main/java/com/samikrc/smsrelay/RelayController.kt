@@ -9,7 +9,9 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.samikrc.smsrelay.core.RelayEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -45,6 +47,7 @@ class RelayController private constructor() {
     private val mutex = Mutex()
 
     private var engine: RelayEngine? = null
+    private var retryJob: Job? = null
     private var activeToken: String? = null
     private var expectedParts = 0
     private var failedParts = 0
@@ -52,7 +55,7 @@ class RelayController private constructor() {
     private var lastAttemptAt = 0L
 
     /**
-     * Main entry point for every incoming SMS, called by [SmsReceiver].
+     * Main entry point for every incoming SMS, called by [SMSReceiver].
      *
      * Reloads settings, refreshes engine config, runs the classification
      * pipeline, executes the resulting effects and persists state. Does nothing
@@ -61,24 +64,33 @@ class RelayController private constructor() {
      * @param context any context
      * @param sender originating address exactly as delivered by the framework
      * @param body full message body (multipart messages are already concatenated)
+     * @param onComplete invoked once processing finished, successfully or not —
+     *        the receiver's `goAsync()` handshake is finished here
      */
-    fun onSmsReceived(context: Context, sender: String, body: String) {
+    fun onSmsReceived(context: Context, sender: String, body: String, onComplete: () -> Unit = {}) {
         scope.launch {
-            mutex.withLock {
-                val appContext = context.applicationContext
-                val settings = SettingsRepository(appContext).current()
-                if (!settings.serviceEnabled) return@withLock
-                val config = settings.toEngineConfig() ?: run {
-                    RelayLog.log(appContext, "relay impossible: invalid OTP regex in settings")
-                    return@withLock
+            try {
+                mutex.withLock {
+                    val appContext = context.applicationContext
+                    val settings = SettingsRepository(appContext).current()
+                    if (!settings.serviceEnabled) {
+                        disable(appContext)
+                        return@withLock
+                    }
+                    val config = settings.toEngineConfig() ?: run {
+                        RelayLog.log(appContext, "relay impossible: invalid OTP regex in settings")
+                        return@withLock
+                    }
+                    val engine = ensureEngine(appContext, config)
+                    val pendingBefore = (engine.state as? RelayEngine.State.Relaying)?.pending
+                    val now = System.currentTimeMillis()
+                    val result = engine.onSmsReceived(sender, body, now)
+                    RelayLog.log(appContext, "sms from ...${sender.takeLast(4)}: ${result.outcome}")
+                    executeEffects(appContext, engine, result.effects, pendingBefore)
+                    persistState(appContext, engine)
                 }
-                val engine = ensureEngine(appContext, config)
-                val pendingBefore = (engine.state as? RelayEngine.State.Relaying)?.pending
-                val now = System.currentTimeMillis()
-                val result = engine.onSmsReceived(sender, body, now)
-                RelayLog.log(appContext, "sms from ...${sender.takeLast(4)}: ${result.outcome}")
-                executeEffects(appContext, engine, result.effects, pendingBefore)
-                persistState(appContext, engine)
+            } finally {
+                onComplete()
             }
         }
     }
@@ -92,7 +104,7 @@ class RelayController private constructor() {
      * resolved). Results for stale or unknown tokens are dropped.
      *
      * @param context any context
-     * @param token correlation token originally passed to [SmsSender.send]
+     * @param token correlation token originally passed to [SMSSender.send]
      * @param part zero-based segment index (unused beyond validation)
      * @param partCount total segments expected for this token
      * @param success whether this segment was accepted for sending
@@ -132,11 +144,10 @@ class RelayController private constructor() {
     /**
      * Periodic watchdog, driven by [RelayService] roughly once per minute.
      *
-     * Two duties: close expired windows even when no SMS arrives, and re-attempt
-     * pending relays whose last send attempt is older than the retry interval
-     * (covers both failure retries and results lost to process death — the
-     * latter resend is safe because a duplicate OTP SMS is harmless compared to
-     * a silently dropped one).
+     * Duties: enforce the master toggle, close expired windows even when no SMS
+     * arrives, and re-attempt pending relays whose last send attempt is older
+     * than the retry interval (covers results lost without process death — a
+     * duplicate OTP SMS is harmless compared to a silently dropped one).
      *
      * @param context any context
      */
@@ -144,17 +155,19 @@ class RelayController private constructor() {
         scope.launch {
             mutex.withLock {
                 val appContext = context.applicationContext
-                val engine = engine ?: return@withLock
+                val settings = SettingsRepository(appContext).current()
+                if (!settings.serviceEnabled) {
+                    disable(appContext)
+                    return@withLock
+                }
+                val config = settings.toEngineConfig()
+                val engine = if (config != null) ensureEngine(appContext, config) else engine ?: return@withLock
                 val now = System.currentTimeMillis()
                 val pendingBefore = (engine.state as? RelayEngine.State.Relaying)?.pending
-                val expiryEffects = engine.expireIfNeeded(now)
-                executeEffects(appContext, engine, expiryEffects, pendingBefore)
-
-                val pending = (engine.state as? RelayEngine.State.Relaying)?.pending
-                if (pending != null && now - lastAttemptAt >= RelayEngine.RETRY_INTERVAL_MILLIS) {
-                    RelayLog.log(appContext, "watchdog retrying pending relay")
-                    executeSend(appContext, pending.owner, pending.body)
-                }
+                executeEffects(appContext, engine, engine.expireIfNeeded(now), pendingBefore)
+                // An invalid stored regex makes relaying impossible, but an open
+                // window must still expire rather than linger forever.
+                if (config != null) maybeRetry(appContext, engine, now)
                 persistState(appContext, engine)
             }
         }
@@ -174,18 +187,29 @@ class RelayController private constructor() {
             mutex.withLock {
                 val appContext = context.applicationContext
                 val settings = SettingsRepository(appContext).current()
-                val config = settings.toEngineConfig() ?: return@withLock
-                val engine = ensureEngine(appContext, config)
-                val now = System.currentTimeMillis()
-                val pendingBefore = (engine.state as? RelayEngine.State.Relaying)?.pending
-                executeEffects(appContext, engine, engine.expireIfNeeded(now), pendingBefore)
-                val pending = (engine.state as? RelayEngine.State.Relaying)?.pending
-                if (pending != null) {
-                    RelayLog.log(appContext, "restored pending relay, re-attempting send")
-                    executeSend(appContext, pending.owner, pending.body)
+                if (!settings.serviceEnabled) {
+                    disable(appContext)
+                    return@withLock
                 }
+                val config = settings.toEngineConfig()
+                val engine = if (config != null) ensureEngine(appContext, config) else engine ?: return@withLock
+                val pendingBefore = (engine.state as? RelayEngine.State.Relaying)?.pending
+                executeEffects(appContext, engine, engine.expireIfNeeded(System.currentTimeMillis()), pendingBefore)
                 persistState(appContext, engine)
             }
+        }
+    }
+
+    /**
+     * Abandons any open window or pending relay because the user disabled the
+     * service (spec §5). Called by the settings toggle; the watchdog and the SMS
+     * path also enforce the toggle defensively.
+     *
+     * @param context any context
+     */
+    fun onServiceDisabled(context: Context) {
+        scope.launch {
+            mutex.withLock { disable(context.applicationContext) }
         }
     }
 
@@ -208,29 +232,85 @@ class RelayController private constructor() {
         }
         val created = RelayEngine(config)
         engine = created
-        restoreState(context, created)
+        val restored = readPersistedState(context) ?: return created
+        // Restore effects are executed, not dropped: a pending relay that expired
+        // while the process was dead still deserves its DROPPED history entry.
+        val pendingBefore = (restored as? RelayEngine.State.Relaying)?.pending
+        executeEffects(context, created, created.restore(restored, System.currentTimeMillis()), pendingBefore)
+        val pending = (created.state as? RelayEngine.State.Relaying)?.pending
+        if (pending != null) {
+            RelayLog.log(context, "restored pending relay, re-attempting send")
+            executeSend(context, pending.owner, pending.body)
+        }
+        persistState(context, created)
         return created
     }
 
-    private suspend fun restoreState(context: Context, engine: RelayEngine) {
+    private suspend fun readPersistedState(context: Context): RelayEngine.State? {
         val prefs = context.stateStore.data.first()
-        val type = prefs[StateKeys.TYPE] ?: return
-        val owner = prefs[StateKeys.OWNER] ?: return
-        val expiresAt = prefs[StateKeys.EXPIRES_AT] ?: return
-        val restored: RelayEngine.State = when (type) {
+        val type = prefs[StateKeys.TYPE] ?: return null
+        val owner = prefs[StateKeys.OWNER] ?: return null
+        val expiresAt = prefs[StateKeys.EXPIRES_AT] ?: return null
+        return when (type) {
             "open" -> RelayEngine.State.WindowOpen(RelayEngine.Window(owner, expiresAt))
             "relaying" -> RelayEngine.State.Relaying(
                 RelayEngine.PendingRelay(
                     owner = owner,
                     expiresAt = expiresAt,
-                    body = prefs[StateKeys.BODY] ?: return,
+                    body = prefs[StateKeys.BODY] ?: return null,
                     originalSender = prefs[StateKeys.ORIGINAL_SENDER] ?: "",
                     attempts = prefs[StateKeys.ATTEMPTS] ?: 0,
                 )
             )
-            else -> return
+            else -> null
         }
-        engine.restore(restored, System.currentTimeMillis())
+    }
+
+    // Tears down relay state for a disabled service (spec §5). Safe to call
+    // repeatedly: an idle engine emits no effects and is not persisted again.
+    private suspend fun disable(context: Context) {
+        retryJob?.cancel()
+        val engine = engine
+        if (engine == null) {
+            clearPersistedState(context)
+            return
+        }
+        val pendingBefore = (engine.state as? RelayEngine.State.Relaying)?.pending
+        val effects = engine.onServiceDisabled()
+        if (effects.isEmpty()) return
+        executeEffects(context, engine, effects, pendingBefore)
+        persistState(context, engine)
+    }
+
+    private suspend fun clearPersistedState(context: Context) {
+        if (context.stateStore.data.first().asMap().isEmpty()) return
+        context.stateStore.edit { it.clear() }
+    }
+
+    // Re-sends the pending relay once its last attempt is older than the retry
+    // interval (spec §3.3). Guarded by [lastAttemptAt] so the watchdog tick and
+    // the scheduled retry cannot both fire within one interval.
+    private suspend fun maybeRetry(context: Context, engine: RelayEngine, now: Long) {
+        val pending = (engine.state as? RelayEngine.State.Relaying)?.pending ?: return
+        if (now - lastAttemptAt < RelayEngine.RETRY_INTERVAL_MILLIS) return
+        RelayLog.log(context, "retrying pending relay (attempt ${pending.attempts + 1})")
+        engine.onSendAttempt()
+        executeSend(context, pending.owner, pending.body)
+    }
+
+    // Precise ~1/minute retry cadence; the watchdog tick remains the safety net
+    // for results that never come back.
+    private fun scheduleRetry(context: Context) {
+        retryJob?.cancel()
+        retryJob = scope.launch {
+            delay(RelayEngine.RETRY_INTERVAL_MILLIS)
+            mutex.withLock {
+                val engine = engine ?: return@withLock
+                if (!SettingsRepository(context).current().serviceEnabled) return@withLock
+                maybeRetry(context, engine, System.currentTimeMillis())
+                persistState(context, engine)
+            }
+        }
     }
 
     private suspend fun persistState(context: Context, engine: RelayEngine) {
@@ -282,6 +362,9 @@ class RelayController private constructor() {
     // call produced [effects] — resolution effects (WindowClosedByRelay / RelayDropped)
     // transition the engine to Idle, so the details history needs are gone by the time
     // we get here.
+    //
+    // History/log writes are disk I/O performed while the caller holds [mutex]. Volume
+    // is a handful of events per relay, so the serialization cost is not a concern.
     private suspend fun executeEffects(
         context: Context,
         engine: RelayEngine,
@@ -294,14 +377,18 @@ class RelayController private constructor() {
                 is RelayEngine.Effect.SendSms -> executeSend(context, effect.to, effect.body)
                 is RelayEngine.Effect.WindowOpened ->
                     RelayLog.log(context, "window opened for ...${ownerSuffix(engine)}")
+                is RelayEngine.Effect.WindowExtended ->
+                    RelayLog.log(context, "window extended for ...${ownerSuffix(engine)}")
                 is RelayEngine.Effect.WindowClosedByRelay ->
                     RelayLog.log(context, "window closed by relay")
                 is RelayEngine.Effect.WindowExpired ->
                     RelayLog.log(context, "window expired")
-                is RelayEngine.Effect.RetryScheduled ->
+                is RelayEngine.Effect.RetryScheduled -> {
                     RelayLog.log(context, "retry scheduled")
+                    scheduleRetry(context)
+                }
                 is RelayEngine.Effect.RelayDropped ->
-                    RelayLog.log(context, "pending relay dropped (window expired)")
+                    RelayLog.log(context, "pending relay dropped")
             }
         }
     }
@@ -318,11 +405,11 @@ class RelayController private constructor() {
         reportedParts = 0
         failedParts = 0
         lastAttemptAt = System.currentTimeMillis()
-        // Part count is determined inside SmsSender; expectedParts is set lazily
+        // Part count is determined inside SMSSender; expectedParts is set lazily
         // by the first result callback. Single-part messages dominate OTP traffic.
         expectedParts = -1
         runCatching {
-            SmsSender.send(context, to, body, token)
+            SMSSender.send(context, to, body, token)
         }.onFailure {
             activeToken = null
             scope.launch {

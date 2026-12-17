@@ -48,7 +48,9 @@ object RelayLog {
      * @return log lines oldest-first, or an empty list if no log exists yet
      */
     suspend fun read(context: Context): List<String> = withContext(Dispatchers.IO) {
-        val file = File(context.filesDir, FILE_NAME)
-        if (file.exists()) file.readLines().filter { it.isNotBlank() } else emptyList()
+        mutex.withLock {
+            val file = File(context.filesDir, FILE_NAME)
+            if (file.exists()) file.readLines().filter { it.isNotBlank() } else emptyList()
+        }
     }
 }
