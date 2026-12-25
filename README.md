@@ -27,25 +27,37 @@ For the complete behavioral specification, edge cases, and architecture, see [do
 
 The app is sideloaded (personal use only, not distributed via Play Store).
 
-### Install via wireless ADB (recommended)
+### Install via USB (wired ADB)
 
-This laptop's USB ports are power-only, so installation happens over WiFi. Phone and laptop must be on the same network.
+1. On the phone: enable **Developer options** (Settings → About phone → tap Build number 7 times), then enable **USB debugging** inside Developer options.
+2. Connect the phone to the computer with a USB cable and accept the **Allow USB debugging?** prompt on the phone (tick "always allow" to skip it in future).
+3. Verify the device is visible, then install:
 
-1. On the phone: enable **Developer options** (Settings → About phone → tap Build number 7 times), then enable **Wireless debugging** inside Developer options.
+```bash
+export PATH="$HOME/Android/Sdk/platform-tools:$PATH"
+adb devices                                                 # your phone should be listed as "device"
+adb install app/build/outputs/apk/debug/smsrelay-debug.apk
+```
+
+### Install via wireless ADB
+
+Phone and computer must be on the same network. No cable required.
+
+1. On the phone: enable **Developer options**, then enable **Wireless debugging** inside Developer options.
 2. On the phone: tap **Pair device with pairing code** — note the IP:port and 6-digit code.
-3. Pair and connect from the laptop:
+3. Pair and connect from the computer:
 
 ```bash
 export PATH="$HOME/Android/Sdk/platform-tools:$PATH"
 adb pair <phone-ip>:<pair-port>     # enter the pairing code when asked
 adb connect <phone-ip>:<connect-port>   # NOTE: the connect port differs from the pair port;
                                         # it is shown on the main Wireless debugging screen
-adb install app/build/outputs/apk/debug/app-debug.apk
+adb install app/build/outputs/apk/debug/smsrelay-debug.apk
 ```
 
-### Install manually
+### Install manually (no ADB)
 
-Copy `app/build/outputs/apk/debug/app-debug.apk` to the phone (Drive, email, whatever works), tap it, and allow "install unknown apps" when prompted.
+Copy `app/build/outputs/apk/debug/smsrelay-debug.apk` to the phone (Drive, email, whatever works), tap it, and allow "install unknown apps" when prompted.
 
 ### First-launch setup
 
@@ -62,24 +74,22 @@ Copy `app/build/outputs/apk/debug/app-debug.apk` to the phone (Drive, email, wha
 - minSdk 31 (Android 12+), target Pixel / stock Android
 - Gradle (Kotlin DSL) with the Gradle wrapper — nothing to install globally
 
-### Toolchain setup (already done on this machine)
+### Toolchain setup
 
-For reproduction on a fresh machine:
-
-- **JDK 21**: full JDK required (a JRE is not enough — Gradle needs `javac`). This machine uses a user-space Temurin JDK at `~/tools/jdk-21.0.13.1+2`, referenced from `org.gradle.java.home` in `~/.gradle/gradle.properties` (machine-local, deliberately not committed). Do not use the system JDK 25 — too new for the Android toolchain.
-- **Android SDK** at `~/Android/Sdk` with `platform-tools`, `platforms;android-35`, `build-tools;35.0.0`. The SDK path lives in `local.properties` (gitignored — each machine creates its own).
+- **JDK 21**: a full JDK is required (a JRE is not enough — Gradle needs `javac`). Point Gradle at it via `org.gradle.java.home` in `~/.gradle/gradle.properties` (user-level, deliberately not committed). Newer major JDK versions may not yet be supported by the Android toolchain; stick to 21.
+- **Android SDK** with `platform-tools`, `platforms;android-35`, `build-tools;35.0.0` (installed via the SDK command-line tools). The SDK location goes in `local.properties` (gitignored — each machine creates its own), e.g. `sdk.dir=$HOME/Android/Sdk`.
 
 ### Build and test
 
 ```bash
 ./gradlew test              # unit tests — relay state machine, OTP detection, settings validation
-./gradlew assembleDebug     # builds app/build/outputs/apk/debug/app-debug.apk
+./gradlew assembleDebug     # builds app/build/outputs/apk/debug/smsrelay-debug.apk
 ```
 
-With wireless ADB connected (see above), you can also:
+With ADB connected (wired or wireless — see Installation), you can also:
 
 ```bash
-adb install -r app/build/outputs/apk/debug/app-debug.apk   # install/reinstall
+adb install -r app/build/outputs/apk/debug/smsrelay-debug.apk   # install/reinstall
 adb logcat | grep -i smsrelay                              # watch logs during testing
 ```
 

@@ -40,6 +40,21 @@ android {
     }
 }
 
+// Name APKs after the app instead of the default "app-<type>.apk",
+// e.g. smsrelay-debug.apk / smsrelay-release.apk.
+// NOTE: outputFileName is not on the public VariantOutput interface in AGP 8.x,
+// so this casts to AGP's internal implementation. If AGP ever moves it, the
+// build fails loudly here — the fix is to re-check the current Variant API.
+androidComponents {
+    onVariants { variant ->
+        variant.outputs.forEach { output ->
+            (output as com.android.build.api.variant.impl.VariantOutputImpl)
+                .outputFileName
+                .set("smsrelay-${variant.buildType}.apk")
+        }
+    }
+}
+
 dependencies {
     // Compose BOM — like a Maven BOM import: one version aligns all Compose artifacts.
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
