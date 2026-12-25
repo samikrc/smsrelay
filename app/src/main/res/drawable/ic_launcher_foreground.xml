@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Adaptive icon foreground: SMS speech bubble with a relay arrow and depth cues.
+  Canvas is 108x108; art inside the 66dp safe zone centered on (54,54).
+  Synced from docs/assets/app-icon.svg — edit the SVG first.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Subtle glow behind the bubble -->
+    <path
+        android:fillColor="#1A6B64"
+        android:fillAlpha="0.5"
+        android:pathData="M82,52 A30,30 0 1 1 22,52 A30,30 0 1 1 82,52 Z" />
+
+    <!-- Speech bubble shadow -->
+    <path
+        android:fillColor="#083230"
+        android:pathData="M31.5,37.5 L75.5,37.5 A8,8 0 0 1 83.5,45.5 L83.5,67.5 A8,8 0 0 1 75.5,75.5 L51.5,75.5 L43.5,83.5 L43.5,75.5 L31.5,75.5 A8,8 0 0 1 23.5,67.5 L23.5,45.5 A8,8 0 0 1 31.5,37.5 Z" />
+
+    <!-- Speech bubble body -->
+    <path
+        android:fillColor="#ECFAF8"
+        android:pathData="M30,36 L74,36 A8,8 0 0 1 82,44 L82,66 A8,8 0 0 1 74,74 L50,74 L42,82 L42,74 L30,74 A8,8 0 0 1 22,66 L22,44 A8,8 0 0 1 30,36 Z" />
+
+    <!-- Bubble highlight strip -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.4"
+        android:pathData="M26,37 L78,37 A2,2 0 0 1 80,39 L80,41 A2,2 0 0 1 78,41 L26,41 A2,2 0 0 1 24,39 L24,39 A2,2 0 0 1 26,37 Z" />
+
+    <!-- Text line 1 -->
+    <path
+        android:fillColor="#8FC5BF"
+        android:pathData="M33.5,45 L58.5,45 A1.5,1.5 0 0 1 60,46.5 L60,46.5 A1.5,1.5 0 0 1 58.5,48 L33.5,48 A1.5,1.5 0 0 1 32,46.5 L32,46.5 A1.5,1.5 0 0 1 33.5,45 Z" />
+
+    <!-- Text line 2 -->
+    <path
+        android:fillColor="#B0DBD6"
+        android:pathData="M33.5,52 L51.5,52 A1.5,1.5 0 0 1 53,53.5 L53,53.5 A1.5,1.5 0 0 1 51.5,55 L33.5,55 A1.5,1.5 0 0 1 32,53.5 L32,53.5 A1.5,1.5 0 0 1 33.5,52 Z" />
+
+    <!-- Arrow shadow -->
+    <path
+        android:fillColor="#083230"
+        android:fillAlpha="0.35"
+        android:pathData="M59,51.5 L71,51.5 L71,45.5 L87,55.5 L71,65.5 L71,59.5 L59,59.5 Z" />
+
+    <!-- Arrow body -->
+    <path
+        android:fillColor="#F9A825"
+        android:pathData="M58,50 L70,50 L70,44 L86,54 L70,64 L70,58 L58,58 Z" />
+
+    <!-- Arrow highlight -->
+    <path
+        android:fillColor="#FFCA28"
+        android:fillAlpha="0.7"
+        android:pathData="M58,50 L70,50 L70,44 L86,54 L70,56 L70,54 L58,54 Z" />
+
+</vector>

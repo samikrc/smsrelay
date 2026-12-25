@@ -4,8 +4,7 @@
   Per spec §6.4 the app has no network access at all — SMS in, SMS out, nothing
   else — so relayed OTPs physically cannot leak to any server.
 -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Receive incoming SMS broadcasts (spec §6.3). READ_SMS is deliberately
          absent: the inbox is never read, only live broadcasts. -->
@@ -24,10 +23,9 @@
 
     <application
         android:label="@string/app_name"
-        android:icon="@drawable/ic_launcher"
+        android:icon="@mipmap/ic_launcher"
         android:theme="@style/Theme.SmsRelay"
-        android:allowBackup="false"
-        tools:ignore="MissingApplicationIcon">
+        android:allowBackup="false">
 
         <activity
             android:name=".MainActivity"

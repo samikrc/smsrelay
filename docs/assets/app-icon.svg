@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Design master for the smsrelay launcher icon.
+  Concept: a rounded SMS speech bubble with a bold relay/forward arrow
+  and layered depth cues (shadow, highlight, gradient feel via stacked fills).
+
+  This SVG is the editable source of truth; Android consumes derived
+  VectorDrawables. Keep them in sync. All art inside the 66dp adaptive-icon
+  safe zone (centered on 54,54 of the 108x108 canvas).
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="108" height="108" viewBox="0 0 108 108">
+
+  <!-- Background -->
+  <rect width="108" height="108" rx="22" fill="#0D4A46"/>
+
+  <!-- Subtle radial glow behind the bubble -->
+  <circle cx="52" cy="52" r="30" fill="#1A6B64" opacity="0.5"/>
+
+  <!-- Speech bubble shadow (offset, darker) -->
+  <path fill="#083230"
+        d="M30,36 h44 a8,8 0 0 1 8,8 v22 a8,8 0 0 1 -8,8 h-24 l-8,8 v-8 h-12 a8,8 0 0 1 -8,-8 v-22 a8,8 0 0 1 8,-8 z"
+        transform="translate(1.5, 1.5)"/>
+
+  <!-- Speech bubble body — rounded rect with tail -->
+  <path fill="#ECFAF8"
+        d="M30,36 h44 a8,8 0 0 1 8,8 v22 a8,8 0 0 1 -8,8 h-24 l-8,8 v-8 h-12 a8,8 0 0 1 -8,-8 v-22 a8,8 0 0 1 8,-8 z"/>
+
+  <!-- Bubble inner highlight strip (top edge catch-light) -->
+  <rect x="26" y="37" width="52" height="4" rx="2" fill="#FFFFFF" opacity="0.4"/>
+
+  <!-- Two short text lines inside the bubble (message content feel) -->
+  <rect x="32" y="45" width="28" height="3" rx="1.5" fill="#8FC5BF"/>
+  <rect x="32" y="52" width="20" height="3" rx="1.5" fill="#B0DBD6"/>
+
+  <!-- Relay arrow — bold, dynamic, overlapping the bubble's right edge -->
+  <!-- Arrow shadow -->
+  <path fill="#083230" opacity="0.35"
+        d="M58,50 h12 v-6 L86,54 L70,64 v-6 h-12 z"
+        transform="translate(1, 1.5)"/>
+  <!-- Arrow body — amber gradient effect via two stacked fills -->
+  <path fill="#F9A825"
+        d="M58,50 h12 v-6 L86,54 L70,64 v-6 h-12 z"/>
+  <path fill="#FFCA28" opacity="0.7"
+        d="M58,50 h12 v-6 L86,54 L70,56 v-2 h-12 z"/>
+
+</svg>

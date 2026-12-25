@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Monochrome layer for Android 13+ themed icons: same glyph as the foreground,
+  flattened to a single fill color. The system tints this to match the wallpaper.
+  Synced from docs/assets/app-icon.svg — edit the SVG first.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Speech bubble -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,36 L74,36 A8,8 0 0 1 82,44 L82,66 A8,8 0 0 1 74,74 L50,74 L42,82 L42,74 L30,74 A8,8 0 0 1 22,66 L22,44 A8,8 0 0 1 30,36 Z" />
+
+    <!-- Text line 1 -->
+    <path
+        android:fillColor="#000000"
+        android:fillAlpha="0.2"
+        android:pathData="M33.5,45 L58.5,45 A1.5,1.5 0 0 1 60,46.5 L60,46.5 A1.5,1.5 0 0 1 58.5,48 L33.5,48 A1.5,1.5 0 0 1 32,46.5 L32,46.5 A1.5,1.5 0 0 1 33.5,45 Z" />
+
+    <!-- Text line 2 -->
+    <path
+        android:fillColor="#000000"
+        android:fillAlpha="0.2"
+        android:pathData="M33.5,52 L51.5,52 A1.5,1.5 0 0 1 53,53.5 L53,53.5 A1.5,1.5 0 0 1 51.5,55 L33.5,55 A1.5,1.5 0 0 1 32,53.5 L32,53.5 A1.5,1.5 0 0 1 33.5,52 Z" />
+
+    <!-- Relay arrow -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M58,50 L70,50 L70,44 L86,54 L70,64 L70,58 L58,58 Z" />
+
+</vector>
