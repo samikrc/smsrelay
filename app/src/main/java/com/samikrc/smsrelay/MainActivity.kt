@@ -91,6 +91,7 @@ class MainActivity : ComponentActivity() {
 private enum class Tab(val label: String) {
     SETTINGS("Settings"),
     HISTORY("History"),
+    PATTERN("Pattern"),
 }
 
 /**
@@ -115,6 +116,7 @@ fun RelayApp(repo: SettingsRepository) {
             when (tab) {
                 Tab.SETTINGS -> SettingsTab(repo)
                 Tab.HISTORY -> HistoryTab()
+                Tab.PATTERN -> PatternTab(repo)
             }
         }
     }
@@ -399,5 +401,137 @@ fun HistoryTab() {
                 }
             }
         }
+    }
+}
+
+/**
+ * Pattern tab (spec §4.4): derives a detection regex from pasted sample SMSes.
+ *
+ * Users paste OTP samples (one per line) and optionally non-OTP messages that
+ * must not match. Generation is deterministic and validated — the strictest
+ * candidate matching every positive and no negative wins. The result is shown
+ * in an editable field with a live match table, and only saved on explicit
+ * "Use this pattern".
+ *
+ * @param repo settings repository — the accepted pattern is written to [Settings.otpRegexPattern]
+ */
+@Composable
+fun PatternTab(repo: SettingsRepository) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
+    var positives by remember { mutableStateOf("") }
+    var negatives by remember { mutableStateOf("") }
+    var result by remember { mutableStateOf<com.samikrc.smsrelay.core.RegexGenerator.Result?>(null) }
+    var pattern by remember { mutableStateOf("") }
+    var savedMessage by remember { mutableStateOf<String?>(null) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("Derive a detection pattern from samples", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Paste a few real OTP messages, one per line. Optionally add messages that must NOT " +
+                "match (spam, transaction alerts) to keep the pattern tight.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+
+        OutlinedTextField(
+            value = positives,
+            onValueChange = { positives = it; savedMessage = null },
+            label = { Text("OTP sample messages (one per line)") },
+            modifier = Modifier.fillMaxWidth().height(160.dp),
+            textStyle = MaterialTheme.typography.bodySmall,
+        )
+        OutlinedTextField(
+            value = negatives,
+            onValueChange = { negatives = it; savedMessage = null },
+            label = { Text("Must NOT match (optional, one per line)") },
+            modifier = Modifier.fillMaxWidth().height(100.dp),
+            textStyle = MaterialTheme.typography.bodySmall,
+        )
+
+        Button(onClick = {
+            val generated = com.samikrc.smsrelay.core.RegexGenerator.generate(
+                positives = positives.lines(),
+                negatives = negatives.lines(),
+            )
+            result = generated
+            pattern = generated.selected?.pattern ?: ""
+            savedMessage = null
+        }) { Text("Generate pattern") }
+
+        result?.let { r ->
+            r.warnings.forEach { warning ->
+                Text(warning, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+
+            if (r.selected != null) {
+                Text("Selected: ${r.selected.strategy}", style = MaterialTheme.typography.labelMedium)
+            }
+
+            OutlinedTextField(
+                value = pattern,
+                onValueChange = { pattern = it; savedMessage = null },
+                label = { Text("Pattern (editable)") },
+                modifier = Modifier.fillMaxWidth(),
+                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            )
+
+            MatchTable(pattern, positives.lines(), negatives.lines())
+
+            if (pattern.isNotBlank()) {
+                Button(onClick = {
+                    scope.launch {
+                        repo.setOtpRegex(pattern)
+                        savedMessage = "Pattern saved — it is now used for OTP detection."
+                    }
+                }) { Text("Use this pattern") }
+            }
+            savedMessage?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+            }
+
+            if (r.attempted.size > 1) {
+                Text("Candidates tried (strictest first)", style = MaterialTheme.typography.labelMedium)
+                r.attempted.forEach { c ->
+                    Text(
+                        "${if (c.passes) "✔" else "✘"} ${c.strategy}: " +
+                            "${c.positivesMatched}/${c.positivesTotal} positives, " +
+                            "${c.falsePositives} false positive(s)",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Live match table: every pasted sample marked against the current pattern.
+ *
+ * @param pattern the regex source being previewed; blank or invalid shows a notice
+ * @param positives sample lines that should match
+ * @param negatives lines that should not match
+ */
+@Composable
+fun MatchTable(pattern: String, positives: List<String>, negatives: List<String>) {
+    val regex = remember(pattern) { runCatching { Regex(pattern) }.getOrNull() }
+    if (regex == null) {
+        Text("Pattern is empty or invalid.", style = MaterialTheme.typography.bodySmall)
+        return
+    }
+    val rows = positives.filter { it.isNotBlank() }.map { it to true } +
+        negatives.filter { it.isNotBlank() }.map { it to false }
+    rows.forEach { (sample, shouldMatch) ->
+        val matches = regex.containsMatchIn(sample)
+        val ok = matches == shouldMatch
+        Text(
+            "${if (ok) "✅" else "❌"} ${if (shouldMatch) "match" else "no match"}: ${sample.take(90)}",
+            style = MaterialTheme.typography.bodySmall,
+        )
     }
 }

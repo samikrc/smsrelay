@@ -137,7 +137,25 @@ Known limitation: services that use phrases like "verification code" without the
 
 ### 4.3 Configurability
 
-The detection regex is a plain user-editable settings field. Invalid regex input must be rejected with validation feedback (never crash the receiver path). Changing the regex requires no rebuild.
+The detection regex is a plain user-editable settings field. Invalid regex input must be rejected with validation feedback (never crash the receiver path). Blank or whitespace-only patterns are treated as invalid — `Regex("")` compiles and matches everything, which would relay arbitrary traffic. Changing the regex requires no rebuild.
+
+### 4.4 Deriving a pattern from samples (self-serve wizard)
+
+Users should not need to know regex syntax. The Pattern tab offers a **generate-from-samples** flow: paste a few real OTP SMSes (one per line) and optionally non-OTP messages that must not match, and the app derives a candidate pattern.
+
+**Algorithm (deterministic, no ML):**
+
+1. **Signal extraction** per sample: word tokens; digit runs, excluding amounts (`INR 212.00`), times (`06:45`), and short runs — leaving 4–8 digit candidates; common keywords appearing in every positive sample (from a curated list: otp, verification, code, passcode, pin, password, one-time, plus any other alphabetic word present in all positives).
+2. **Candidate generation, strictest first:**
+   - *Literal-anchor regex*: the longest contiguous word sequence (≥ 3 tokens) common to all positives, digit tokens generalized to `\d{n}`, gaps as `[\s\S]*`. Catches exactly that service's wording — useful when the message lacks the word "OTP".
+   - *Keyword + exact code length*: `(?i)(?=.*\b(k1|k2)\b)(?=.*\b\d{L}\b).*` where L is the code length common to all positives.
+   - *Keyword + code-length range*.
+   - *Digits only* — always flagged with a warning; never auto-selected silently.
+3. **Validation**: a candidate is acceptable only if it matches **100% of positives** and **0 negatives**. The strictest acceptable candidate is selected. If none passes, the wizard reports which candidate failed on which samples instead of silently loosening.
+
+**UI behavior:** the generated pattern lands in an editable field; a live test table shows every pasted sample with match/no-match against the current pattern; an explicit "Use this pattern" action saves it to settings. Users can always edit or reject the result — the wizard is a starting point, not a lock-in.
+
+**Known limits (accepted):** heterogeneous samples may yield only the keyword+digits fallback; samples containing no 4–8 digit run yield no pattern; the literal-anchor candidate is format-specific by construction and will not catch a bank that rewords its messages.
 
 A **blank** pattern is treated as invalid, not as a valid empty regex: an empty
 pattern matches every message, which would silently invert the strict-detection
@@ -150,7 +168,7 @@ bias of §4.2 (any message arriving during a window would be relayed).
 | Whitelisted numbers | empty | Add/remove list. Normalized on save. Empty whitelist = app relays nothing, ever. |
 | Trigger keyword | `OTP` | Exact-match, case-insensitive, trimmed. |
 | Window duration | 10 minutes | |
-| OTP detection regex | see §4.1 | Advanced field, validated on input |
+| OTP detection regex | see §4.1 | Advanced field, validated on input; can be derived from pasted samples via the Pattern tab (§4.4) |
 | Service enabled | on | Master toggle for the relay service. Turning it off stops the foreground service and closes any open window, dropping a pending relay (logged; no further send attempts). |
 
 The screen also shows current status at a glance: whether the service is running and whether a window is currently open (and when it expires).
@@ -174,7 +192,8 @@ The screen also shows current status at a glance: whether the service is running
 5. **SMSSender**: wraps `SmsManager`, uses the system default SMS subscription, handles multipart, reports success/failure callbacks to the engine.
 6. **Settings UI** (Compose): the single screen from §5.
 7. **Relay log** (in-app only): minimal diagnostic record of events (window opened/closed, relay success/failure) for troubleshooting "why didn't it forward". Never leaves the device.
-8. **Relay history** (in-app only, user-facing): record of recently relayed SMS — timestamp, recipient, original sender, verbatim body, and final outcome (**sent** or **dropped**; intermediate send failures live in the diagnostic log, since a relay can be retried many times before it resolves). Displayed in a History tab with a button that clears all entries older than 7 days. Never leaves the device. Entries are stored as JSON-lines in internal storage; volume is trivially low for personal use. Privacy note: bodies include live-at-the-time OTP codes, accepted because OTPs expire in minutes, storage is on-device only, and the app has no network access.
+8. **RegexGenerator** (pure Kotlin, no Android dependencies): derives candidate detection patterns from pasted samples per §4.4; unit-tested like the engine.
+9. **Relay history** (in-app only, user-facing): record of recently relayed SMS — timestamp, recipient, original sender, verbatim body, and final outcome (**sent** or **dropped**; intermediate send failures live in the diagnostic log, since a relay can be retried many times before it resolves). Displayed in a History tab with a button that clears all entries older than 7 days. Never leaves the device. Entries are stored as JSON-lines in internal storage; volume is trivially low for personal use. Privacy note: bodies include live-at-the-time OTP codes, accepted because OTPs expire in minutes, storage is on-device only, and the app has no network access.
 
 ### 6.3 Reliability model
 
@@ -208,5 +227,6 @@ Notably **not required**: `READ_SMS` — the app never reads the SMS inbox, only
 
 ## 8. Testing strategy
 
+- **Unit tests** for `RegexGenerator`: candidate strictness ordering, full-positive/zero-negative validation, heterogeneous-sample fallback, and negative rejection.
 - **Unit tests** for `RelayEngine`: the full classification matrix of §3.1/§3.6, window replacement, expiry, one-shot close, retry-until-expiry, trigger-while-relaying (§2.3) and service-disable teardown. Also regex detection tests against real (redacted) OTP samples and near-miss negatives, and settings tests for the blank/invalid regex rejection of §4.3.
 - **Manual verification** on the target device: end-to-end trigger → OTP → relay, reboot survival, battery-optimization behavior.

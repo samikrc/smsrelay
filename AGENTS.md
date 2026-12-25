@@ -24,6 +24,12 @@ match. README covers user-facing install/build instructions.
   of each rule; test classes carry a class-level KDoc referencing the relevant
   spec section.
 
+## Committing
+
+- **Never commit new code without the user's explicit review and go-ahead.**
+  Make the changes, verify (build + tests green), report what changed, and
+  wait. The user reviews the diff before any commit.
+
 ## Build & verify
 
 Requires JDK 21 (a full JDK, not a JRE) — the machine-local pin lives in
@@ -32,14 +38,14 @@ Android SDK lives at `~/Android/Sdk` via gitignored `local.properties`.
 
 ```bash
 ./gradlew test              # unit tests — must be green before any commit
-./gradlew assembleDebug     # debug APK at app/build/outputs/apk/debug/app-debug.apk
+./gradlew assembleDebug     # debug APK at app/build/outputs/apk/debug/smsrelay-debug.apk
 ```
 
 ## Device testing
 
-USB is power-only on the development laptop. Install/test over wireless ADB
-(`adb pair` / `adb connect` — phone and laptop on the same WiFi) or sideload
-the APK by copying it to the phone.
+Install/test via wired ADB, wireless ADB (`adb pair` / `adb connect` — phone
+and computer on the same network), or by copying the APK to the phone. Keep
+README's Installation section in sync when either flow changes.
 
 ## Architecture guardrails
 
