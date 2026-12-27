@@ -1,31 +1,45 @@
 package com.samikrc.smsrelay
 
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.provider.ContactsContract
 import android.provider.Settings as AndroidSettings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.Image
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -44,13 +58,21 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.res.colorResource
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import com.samikrc.smsrelay.core.PhoneNumber
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -81,10 +103,56 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    RelayApp(repo)
+                    // Survives config changes (rotation) so the splash never replays.
+                    var showSplash by rememberSaveable { mutableStateOf(true) }
+                    LaunchedEffect(Unit) {
+                        delay(SPLASH_DURATION_MILLIS)
+                        showSplash = false
+                    }
+                    if (showSplash) SplashContent() else RelayApp(repo)
                 }
             }
         }
+    }
+}
+
+/** How long the branded splash stays up before the main UI appears. */
+private const val SPLASH_DURATION_MILLIS = 2000L
+
+/**
+ * Branded splash: launcher artwork and the app name on the icon's background
+ * color, visually continuing the Android 12+ system splash (theme attrs in
+ * themes.xml) for a seamless cold start.
+ */
+@Composable
+fun SplashContent() {
+    // The Android 12+ system splash cannot be disabled; instead the icon is
+    // rendered here at the same size and position the OS uses (288dp, exact
+    // center) so the hand-off is invisible — only the text fades in.
+    val textAlpha = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        delay(300)
+        textAlpha.animateTo(1f, animationSpec = tween(durationMillis = 400))
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colorResource(R.color.ic_launcher_background)),
+    ) {
+        Image(
+            painter = painterResource(R.drawable.ic_launcher_foreground),
+            contentDescription = null,
+            modifier = Modifier.size(288.dp).align(Alignment.Center),
+        )
+        Text(
+            "SMS Relay",
+            style = MaterialTheme.typography.headlineMedium,
+            color = MaterialTheme.colorScheme.onBackground,
+            modifier = Modifier
+                .align(Alignment.Center)
+                .offset(y = 200.dp)
+                .alpha(textAlpha.value),
+        )
     }
 }
 
@@ -133,8 +201,9 @@ fun SettingsTab(repo: SettingsRepository) {
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
     var loaded by remember { mutableStateOf<Settings?>(null) }
-    var regexError by remember { mutableStateOf(false) }
     val settings = loaded ?: Settings()
+    var verificationTarget by remember { mutableStateOf<WhitelistEntry?>(null) }
+    val provenSenders by repo.provenSenders.collectAsStateWithLifecycle(emptySet())
 
     LaunchedEffect(Unit) {
         repo.settings.collectLatest { loaded = it }
@@ -169,33 +238,105 @@ fun SettingsTab(repo: SettingsRepository) {
 
         HorizontalDivider()
         Text("Whitelisted numbers", style = MaterialTheme.typography.titleMedium)
-        settings.whitelist.forEach { number ->
+        Text(
+            "Only these numbers can open a relay window. Entries come from your contacts, " +
+                "never typed — a mistyped digit could misdirect an OTP.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        // Android exposes no API to detect whether RCS is actually enabled —
+        // the IMS APIs report carrier-IMS state, not Google Messages' over-the-top
+        // RCS, and are permission-locked regardless. So instead of detection, the
+        // warning stays up until the user explicitly confirms they complied (spec §2.2).
+        if (!settings.rcsWarningDismissed) {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Triggers must arrive as plain SMS — apps cannot read RCS chat messages (Google Messages " +
+                            "chat features). On THIS phone: Google Messages → " +
+                            "Settings → RCS chats → off. Senders then fall back to SMS automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    OutlinedButton(onClick = { scope.launch { repo.dismissRcsWarning() } }) {
+                        Text("Done — RCS is off on this phone")
+                    }
+                }
+            }
+        }
+        settings.whitelist.sortedBy { it.number }.forEach { entry ->
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(number, modifier = Modifier.weight(1f), fontFamily = FontFamily.Monospace)
-                TextButton(onClick = { scope.launch { repo.removeFromWhitelist(number) } }) {
+                Column(modifier = Modifier.weight(1f)) {
+                    if (entry.name.isNotBlank()) {
+                        Text(entry.name, style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            entry.number,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    } else {
+                        Text(entry.number, fontFamily = FontFamily.Monospace)
+                    }
+                }
+                if (entry.number !in provenSenders) {
+                    OutlinedButton(onClick = { verificationTarget = entry }) {
+                        Text("Verify")
+                    }
+                }
+                OutlinedButton(onClick = { scope.launch { repo.removeFromWhitelist(entry.number) } }) {
                     Text("Remove")
                 }
             }
         }
-        var newNumber by remember { mutableStateOf("") }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(
-                value = newNumber,
-                onValueChange = { newNumber = it },
-                label = { Text("Add number") },
-                modifier = Modifier.weight(1f),
-                singleLine = true,
-            )
-            TextButton(onClick = {
-                scope.launch {
-                    repo.addToWhitelist(newNumber)
-                    newNumber = ""
-                }
-            }) { Text("Add") }
+        verificationTarget?.let { target ->
+            key(target) {
+                VerifyTriggerCard(
+                    entry = target,
+                    triggerKeyword = settings.triggerKeyword,
+                    onClose = { verificationTarget = null },
+                )
+            }
         }
+        // System contact picker: the returned row URI carries a temporary read
+        // grant, so the number AND the display name can be read without
+        // requesting READ_CONTACTS.
+        val contactPicker = rememberLauncherForActivityResult(
+            ActivityResultContracts.StartActivityForResult()
+        ) { result ->
+            if (result.resultCode == Activity.RESULT_OK) {
+                val picked = result.data?.data?.let { uri ->
+                    context.contentResolver.query(
+                        uri,
+                        arrayOf(
+                            ContactsContract.CommonDataKinds.Phone.NUMBER,
+                            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                        ),
+                        null, null, null,
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            (cursor.getString(0) ?: "") to (cursor.getString(1) ?: "")
+                        } else null
+                    }
+                }
+                if (picked != null && picked.first.isNotBlank()) {
+                    scope.launch { repo.addToWhitelist(picked.first, picked.second) }
+                }
+            }
+        }
+        OutlinedButton(onClick = {
+            contactPicker.launch(
+                Intent(
+                    Intent.ACTION_PICK,
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                )
+            )
+        }) { Text("Pick from contacts") }
 
         HorizontalDivider()
-        Text("Trigger keyword", style = MaterialTheme.typography.titleMedium)
+        Text("Trigger keyword (case-insensitive)", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "The exact message (case-insensitive) that opens a relay window.",
+            style = MaterialTheme.typography.bodySmall,
+        )
         // Keyed on "settings loaded" rather than on the stored value: keying on the
         // value would reset the field mid-edit every time the user's own keystroke
         // is persisted (the stored form is trimmed, so typing "OTP please" broke).
@@ -211,6 +352,11 @@ fun SettingsTab(repo: SettingsRepository) {
         )
 
         Text("Window duration (minutes)", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "How long a window stays open after a trigger. One OTP is relayed per window, " +
+                "then it closes — a new OTP needs a new trigger.",
+            style = MaterialTheme.typography.bodySmall,
+        )
         var minutes by remember(loaded != null) {
             mutableStateOf((settings.windowDurationMillis / 60000).toString())
         }
@@ -226,25 +372,68 @@ fun SettingsTab(repo: SettingsRepository) {
             singleLine = true,
         )
 
-        Text("OTP detection regex", style = MaterialTheme.typography.titleMedium)
-        var regex by remember(loaded != null) { mutableStateOf(settings.otpRegexPattern) }
-        OutlinedTextField(
-            value = regex,
-            onValueChange = {
-                regex = it
-                // Blank is invalid, not a harmless empty pattern: "" matches every
-                // message and would relay whatever arrives during a window (spec §4.3).
-                val valid = it.isNotBlank() && runCatching { Regex(it) }.isSuccess
-                regexError = !valid
-                if (valid) scope.launch { repo.setOtpRegex(it) }
-            },
-            modifier = Modifier.fillMaxWidth(),
-            isError = regexError,
-            supportingText = {
-                if (regexError) Text("Invalid regex — the previous valid one is still in effect")
-            },
-            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+        HorizontalDivider()
+        Text("OTP detection patterns", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "A message is treated as an OTP when it matches any entry. Rows are read-only; " +
+                "use the edit action for deliberate changes.",
+            style = MaterialTheme.typography.bodySmall,
         )
+        if (settings.otpPatterns.isEmpty()) {
+            Text(
+                "No patterns configured — no SMS will ever be detected as an OTP. " +
+                    "Trigger acks warn the requester accordingly.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        // null = no dialog; -1 = adding a new entry; otherwise index of the entry being edited
+        var patternDialog by remember { mutableStateOf<Int?>(null) }
+        settings.otpPatterns.forEachIndexed { index, entry ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    if (entry.label.isNotBlank()) {
+                        Text(entry.label, style = MaterialTheme.typography.bodyMedium)
+                    }
+                    Text(
+                        entry.pattern,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+                IconButton(onClick = { patternDialog = index }) {
+                    Icon(Icons.Default.Edit, contentDescription = "Edit pattern")
+                }
+                OutlinedButton(onClick = { scope.launch { repo.removeOtpPattern(index) } }) {
+                    Text("Remove")
+                }
+            }
+        }
+        OutlinedButton(onClick = { patternDialog = -1 }) { Text("Add pattern") }
+
+        patternDialog?.let { index ->
+            val editing = settings.otpPatterns.getOrNull(index)
+            if (index == -1 || editing != null) {
+                PatternEditDialog(
+                    title = if (index == -1) "Add OTP pattern" else "Edit OTP pattern",
+                    initialLabel = editing?.label.orEmpty(),
+                    initialPattern = editing?.pattern.orEmpty(),
+                    onDismiss = { patternDialog = null },
+                    onSave = { label, pattern ->
+                        scope.launch {
+                            if (index == -1) {
+                                repo.addOtpPattern(label, pattern)
+                            } else {
+                                repo.updateOtpPattern(index, label, pattern)
+                            }
+                        }
+                        patternDialog = null
+                    },
+                )
+            } else {
+                patternDialog = null
+            }
+        }
 
         EngineStatusCard()
     }
@@ -255,19 +444,25 @@ fun SettingsTab(repo: SettingsRepository) {
  */
 @Composable
 fun EngineStatusCard() {
+    // Reactive engine state — updates the instant an SMS changes it. The
+    // per-second tick below only drives the countdown while a window is open.
+    val state by RelayController.instance.stateFlow.collectAsStateWithLifecycle()
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            now = System.currentTimeMillis()
-            kotlinx.coroutines.delay(5000)
+    LaunchedEffect(state) {
+        if (state is com.samikrc.smsrelay.core.RelayEngine.State.WindowOpen) {
+            while (true) {
+                now = System.currentTimeMillis()
+                kotlinx.coroutines.delay(1000)
+            }
         }
     }
-    val state = RelayController.instance.currentState()
-    val text = when (state) {
-        is com.samikrc.smsrelay.core.RelayEngine.State.WindowOpen ->
-            "Window open — expires in ${((state.window.expiresAt - now) / 1000).coerceAtLeast(0)}s"
+    val text = when (val s = state) {
+        is com.samikrc.smsrelay.core.RelayEngine.State.WindowOpen -> {
+            val remaining = ((s.window.expiresAt - now) / 1000).coerceAtLeast(0)
+            "Window open — expires in ${remaining / 60}m ${remaining % 60}s"
+        }
         is com.samikrc.smsrelay.core.RelayEngine.State.Relaying ->
-            "Relaying OTP… (attempt ${state.pending.attempts + 1})"
+            "Relaying OTP… (attempt ${s.pending.attempts + 1})"
         else -> "Idle — waiting for trigger"
     }
     Card(modifier = Modifier.fillMaxWidth()) {
@@ -359,9 +554,9 @@ fun HistoryTab() {
                     pruneMessage = "Removed $removed old entr${if (removed == 1) "y" else "ies"}"
                     refreshTick++
                 }
-            }) { Text("Clear entries older than a week") }
+            }) { Text("Clear entries\nolder than a week") }
             Spacer(modifier = Modifier.weight(1f))
-            TextButton(onClick = { refreshTick++ }) { Text("Refresh") }
+            OutlinedButton(onClick = { refreshTick++ }) { Text("Refresh") }
         }
         pruneMessage?.let {
             Text(it, style = MaterialTheme.typography.bodySmall)
@@ -410,10 +605,10 @@ fun HistoryTab() {
  * Users paste OTP samples (one per line) and optionally non-OTP messages that
  * must not match. Generation is deterministic and validated — the strictest
  * candidate matching every positive and no negative wins. The result is shown
- * in an editable field with a live match table, and only saved on explicit
- * "Use this pattern".
+ * in an editable field with a live match table, and only added to the pattern
+ * list (with an optional label) on explicit "Add to OTP patterns" (spec §4.4).
  *
- * @param repo settings repository — the accepted pattern is written to [Settings.otpRegexPattern]
+ * @param repo settings repository — accepted patterns are appended to the list
  */
 @Composable
 fun PatternTab(repo: SettingsRepository) {
@@ -484,12 +679,37 @@ fun PatternTab(repo: SettingsRepository) {
             MatchTable(pattern, positives.lines(), negatives.lines())
 
             if (pattern.isNotBlank()) {
+                var showLabelDialog by remember { mutableStateOf(false) }
                 Button(onClick = {
-                    scope.launch {
-                        repo.setOtpRegex(pattern)
-                        savedMessage = "Pattern saved — it is now used for OTP detection."
-                    }
-                }) { Text("Use this pattern") }
+                    if (SettingsRepository.isValidPattern(pattern)) showLabelDialog = true
+                }) { Text("Add to OTP patterns") }
+                if (showLabelDialog) {
+                    var label by remember { mutableStateOf("") }
+                    AlertDialog(
+                        onDismissRequest = { showLabelDialog = false },
+                        title = { Text("Add to OTP patterns") },
+                        text = {
+                            OutlinedTextField(
+                                value = label,
+                                onValueChange = { label = it },
+                                label = { Text("Label (optional, e.g. HDFC)") },
+                                singleLine = true,
+                            )
+                        },
+                        confirmButton = {
+                            OutlinedButton(onClick = {
+                                scope.launch {
+                                    repo.addOtpPattern(label, pattern)
+                                    savedMessage = "Added to OTP patterns — it is now used for detection."
+                                }
+                                showLabelDialog = false
+                            }) { Text("Add") }
+                        },
+                        dismissButton = {
+                            OutlinedButton(onClick = { showLabelDialog = false }) { Text("Cancel") }
+                        },
+                    )
+                }
             }
             savedMessage?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
@@ -535,3 +755,151 @@ fun MatchTable(pattern: String, positives: List<String>, negatives: List<String>
         )
     }
 }
+
+/**
+ * Add/edit dialog for one OTP detection pattern (spec §4.3).
+ *
+ * The only way patterns are written: list rows are read-only so accidental
+ * edits are impossible. The regex field validates live; the save action stays
+ * disabled until the pattern compiles and is non-blank.
+ *
+ * @param title dialog heading ("Add…" or "Edit…")
+ * @param initialLabel label to prefill, blank for a new entry
+ * @param initialPattern regex source to prefill, blank for a new entry
+ * @param onDismiss invoked when the dialog is cancelled or dismissed
+ * @param onSave invoked with the trimmed label and validated pattern on confirm
+ */
+@Composable
+fun PatternEditDialog(
+    title: String,
+    initialLabel: String,
+    initialPattern: String,
+    onDismiss: () -> Unit,
+    onSave: (label: String, pattern: String) -> Unit,
+) {
+    var label by remember { mutableStateOf(initialLabel) }
+    var pattern by remember { mutableStateOf(initialPattern) }
+    val valid = SettingsRepository.isValidPattern(pattern)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it },
+                    label = { Text("Label (optional, e.g. HDFC)") },
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = pattern,
+                    onValueChange = { pattern = it },
+                    label = { Text("Regex") },
+                    isError = pattern.isNotEmpty() && !valid,
+                    supportingText = {
+                        if (pattern.isEmpty()) {
+                            Text("A message matching any pattern is treated as an OTP.")
+                        } else if (!valid) {
+                            // Blank matches everything (spec §4.3); anything else must compile.
+                            Text(if (pattern.isBlank()) "Blank patterns are not allowed" else "Invalid regex")
+                        }
+                    },
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                )
+            }
+        },
+        confirmButton = {
+            OutlinedButton(onClick = { onSave(label, pattern) }, enabled = valid) { Text("Save") }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+/**
+ * Trigger verification card (spec §5): empirically tests whether triggers from
+ * one whitelisted phone arrive as SMS — the property RCS silently breaks and
+ * no API can introspect.
+ *
+ * Instructs the installer to send the trigger keyword from that phone and
+ * listens for up to [VERIFY_TIMEOUT_SECONDS]: a window opening (or an in-flight
+ * relay extending) under that number's ownership means the full pipeline works.
+ * The comparison is against the engine state captured at card creation, so a
+ * pre-existing window owned by the same number is not mistaken for success —
+ * but a re-trigger of it is, since the replacement window is a new object.
+ *
+ * @param entry the whitelist entry being verified
+ * @param triggerKeyword the active trigger keyword, shown in the instructions
+ * @param onClose invoked when the card is dismissed
+ */
+@Composable
+fun VerifyTriggerCard(entry: WhitelistEntry, triggerKeyword: String, onClose: () -> Unit) {
+    val engineState by RelayController.instance.stateFlow.collectAsStateWithLifecycle()
+    val startSnapshot = remember { RelayController.instance.stateFlow.value }
+    var secondsLeft by remember { mutableIntStateOf(VERIFY_TIMEOUT_SECONDS) }
+    var attempt by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(attempt) {
+        secondsLeft = VERIFY_TIMEOUT_SECONDS
+        while (secondsLeft > 0) {
+            kotlinx.coroutines.delay(1000)
+            secondsLeft--
+        }
+    }
+
+    val stateOwner = when (val s = engineState) {
+        is com.samikrc.smsrelay.core.RelayEngine.State.WindowOpen -> s.window.owner
+        is com.samikrc.smsrelay.core.RelayEngine.State.Relaying -> s.pending.owner
+        else -> null
+    }
+    val verified = engineState != startSnapshot &&
+        stateOwner != null &&
+        PhoneNumber.matches(stateOwner, entry.number)
+    val timedOut = secondsLeft == 0 && !verified
+
+    val label = if (entry.name.isNotBlank()) "${entry.name} (${entry.number})" else entry.number
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            when {
+                verified -> {
+                    Text(
+                        "Verified — the trigger from $label arrived as SMS and opened a window. " +
+                            "The full pipeline works for this sender.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    OutlinedButton(onClick = onClose) { Text("Done") }
+                }
+                timedOut -> {
+                    Text(
+                        "No trigger arrived within 2 minutes. The message was probably sent as an " +
+                            "RCS chat message, which is invisible to apps — check that RCS is off on " +
+                            "this phone (Google Messages → Settings → RCS chats), then retry.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Row {
+                        OutlinedButton(onClick = { attempt++ }) { Text("Retry") }
+                        OutlinedButton(onClick = onClose) { Text("Dismiss") }
+                    }
+                }
+                else -> {
+                    Text(
+                        "Now send \"" + triggerKeyword + "\" (nothing else) from $label. " +
+                            "Waiting… " + (secondsLeft / 60) + ":" + "%02d".format(secondsLeft % 60),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        "This uses the real pipeline: the window opens for real and the requester receives the ack.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedButton(onClick = onClose) { Text("Cancel") }
+                }
+            }
+        }
+    }
+}
+
+/** How long the verification card listens for a trigger before timing out. */
+private const val VERIFY_TIMEOUT_SECONDS = 120

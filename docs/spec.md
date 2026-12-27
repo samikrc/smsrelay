@@ -18,6 +18,15 @@ The app does **not** continuously forward messages. Relaying happens only when e
 
 The app listens to incoming SMS via the `SMS_RECEIVED` broadcast. It never intercepts, blocks, modifies, or deletes messages. All SMS continue to arrive normally in the user's chosen SMS app (e.g. Google Messages). The app is never the default SMS handler and requires no SMS-inbox read access.
 
+**Only real SMS produce this broadcast.** Two message classes are structurally invisible to the app:
+
+- **RCS chat messages** (Google Messages "chat features") never generate `SMS_RECEIVED`, and Android exposes no public API for third-party apps to observe RCS content (as of Android 16, Google's issue tracker requests for such an API remain open). A trigger sent as RCS simply never arrives.
+- **MMS** never generates `SMS_RECEIVED` either (it arrives as a WAP push consumed by the default SMS app).
+
+Consequence: **triggers must arrive as plain SMS.** The canonical setup is that **whoever installs the app switches the relay phone itself to non-RCS mode** (Google Messages → Settings → RCS chats → off) — senders then fall back to SMS automatically with no action or cooperation needed on their side, which is what makes the app self-serve for family members. (Fallback alternatives, when the relay phone's owner insists on keeping RCS: each sender disables RCS on their own phone, or sends triggers from a non-RCS SMS app.) This limitation does not affect the relay payload itself: bank OTPs always arrive as plain SMS from carrier gateways.
+
+Detection is impossible: the framework IMS APIs report carrier-IMS RCS state, not Google Messages' over-the-top RCS (and are privileged-permission-locked regardless), so the app cannot know whether RCS is enabled. The settings screen therefore shows the warning unconditionally until the user explicitly acknowledges having switched to non-RCS mode; a misconfigured setup simply produces silence on triggers, which is why the ack of §3.4 is the practical confirmation signal.
+
 ### 2.3 Relay window
 
 The central abstraction. A window is opened by a valid trigger and has:
@@ -64,9 +73,11 @@ Every incoming SMS is evaluated in this exact order:
 2. **Is a window currently open (not expired)?**
    - **No** → ignore. No logging-worthy event, though it may be counted for diagnostics.
    - **Yes** → continue to step 3.
-3. **Does the message match the OTP detection regex?**
+3. **Does the message match any configured OTP detection pattern (§4.3)?**
    - **No** → ignore; window stays open. Non-OTP messages never consume the window.
    - **Yes** → **relay**: forward the message body **verbatim** via SMS to the window owner's number, then close the window.
+
+   An empty pattern list matches nothing — windows still open and acks are still sent (with the warning variant of §3.4), but no SMS is ever relayed until a pattern is configured.
 
 ### 3.2 Forwarded message format
 
@@ -82,9 +93,20 @@ If the forward SMS fails to send (no signal, no SMS balance, airplane mode):
 - If the window expires without a successful send, drop silently and record the failure in the in-app log.
 - The window does **not** close on a failed attempt — it closes only on success or expiry.
 
-### 3.4 Silence toward the requester
+### 3.4 Ack toward the requester
 
-The app sends **no** confirmation, acknowledgment, timeout, or error SMSes. The forwarded OTP itself is the only message the requester ever receives. Rationale: every SMS costs carrier balance, and the requester can simply re-trigger if nothing arrives.
+When a trigger is accepted, the app sends one acknowledgment SMS back to the requester, confirming that the window is open and the OTP will be forwarded. The text is picked at random from four variations and addressed to the requester's **first name** taken from their whitelist entry's contact name (the full name when it is a single word; the name is omitted gracefully when the entry has none):
+
+1. `Hi {name}, OTP relay is active. I'll forward the next OTP SMS to you.`
+2. `Ack — {name}, your OTP window is open. The next OTP SMS comes straight to you.`
+3. `Got it, {name}. The next OTP SMS will be forwarded to you automatically.`
+4. `Noted, {name}. I'll pass along the next OTP SMS the moment it arrives.`
+
+Without a name each variant drops the name (e.g. `Got it. The next OTP SMS will be forwarded to you automatically.`).
+
+**Warning variant:** if no OTP detection patterns are configured at the time the trigger is accepted (§4.3 — the strict empty list), the ack instead reads the fixed text `Ack: however no SMS would be sent - no matching rule` (no name, no variation — clarity beats variety for an error condition), so the requester is not left waiting for a relay that can never happen.
+
+The ack is best-effort (single attempt, no retry) — its failure never affects the relay itself. No other status SMSes (timeout notices, relay confirmations) are sent; the forwarded OTP is the only other message the requester receives.
 
 ### 3.5 Phone number normalization
 
@@ -103,10 +125,12 @@ Numbers are normalized before comparison so that whitelisted entries match regar
 | Different whitelisted person triggers during open window | Window retargets to the new owner, timer resets |
 | Service disabled while a window is open or a relay is pending | Window closed, pending relay dropped and logged; no further send attempts |
 | Multiple OTP-ish SMS arrive in one window | First one is relayed; window closes; rest ignored |
-| Trigger keyword with extra whitespace / different case (`" otp "`, `"Otp"`) | Valid trigger (trimmed, case-insensitive) |
+| Trigger keyword with extra whitespace / different case (`" otp "`, `"Otp"`) | Valid trigger (trimmed, case-insensitive) + ack SMS to requester |
+| Trigger accepted while no OTP patterns are configured | Window opens normally + warning ack (`no SMS would be sent - no matching rule`); nothing can match until a pattern is added |
 | Trigger keyword embedded in a longer message (`"send otp pls"`) | **Not** a trigger — exact match only |
 | Phone reboots | Service auto-restarts via boot receiver; any open window is restored if unexpired, or discarded if past expiry |
 | Forward send fails | Retry ~1/min until window expiry, then drop + log |
+| Trigger sent as RCS chat message or MMS | Never reaches the app at all (§2.2) — indistinguishable from silence. Triggers must be plain SMS |
 
 ## 4. OTP detection
 
@@ -135,9 +159,14 @@ The strict bias is deliberate:
 
 Known limitation: services that use phrases like "verification code" without the literal word "OTP" will not match the default. The regex is user-editable in settings for exactly this reason; a wider variant is `(?i)(?=.*\b(otp|verification|passcode)\b)(?=.*\b\d{4,8}\b).*`.
 
-### 4.3 Configurability
+### 4.3 Configurability: a list of labeled patterns
 
-The detection regex is a plain user-editable settings field. Invalid regex input must be rejected with validation feedback (never crash the receiver path). Blank or whitespace-only patterns are treated as invalid — `Regex("")` compiles and matches everything, which would relay arbitrary traffic. Changing the regex requires no rebuild.
+Detection uses a user-managed **list of patterns**, one per bank/service typically. A message is OTP-looking when it matches **any** entry (logical OR). Each entry has a regex plus an **optional label** (e.g. "HDFC") shown in the list so entries can be told apart.
+
+- **Add/edit** happen only through an explicit dialog (the list rows themselves are read-only with an edit action) — the regex is the safety-critical knob of the whole app, so accidental edits must be impossible.
+- **Validation on input:** invalid regex input is rejected with feedback and never saved; blank or whitespace-only patterns are treated as invalid — `Regex("")` compiles and matches everything, which would relay arbitrary traffic. Entries can be removed freely.
+- **Empty list is strict:** with zero entries, nothing ever matches (§3.1). The requester is warned via the ack variant of §3.4; the settings screen shows a warning that no OTP can be detected.
+- Changing the list requires no rebuild.
 
 ### 4.4 Deriving a pattern from samples (self-serve wizard)
 
@@ -153,7 +182,7 @@ Users should not need to know regex syntax. The Pattern tab offers a **generate-
    - *Digits only* — always flagged with a warning; never auto-selected silently.
 3. **Validation**: a candidate is acceptable only if it matches **100% of positives** and **0 negatives**. The strictest acceptable candidate is selected. If none passes, the wizard reports which candidate failed on which samples instead of silently loosening.
 
-**UI behavior:** the generated pattern lands in an editable field; a live test table shows every pasted sample with match/no-match against the current pattern; an explicit "Use this pattern" action saves it to settings. Users can always edit or reject the result — the wizard is a starting point, not a lock-in.
+**UI behavior:** the generated pattern lands in an editable field; a live test table shows every pasted sample with match/no-match against the current pattern; an explicit "Add to OTP patterns" action prompts for an optional label and appends it to the pattern list of §4.3 — it never silently replaces existing entries. Users can always edit or reject the result before adding — the wizard is a starting point, not a lock-in.
 
 **Known limits (accepted):** heterogeneous samples may yield only the keyword+digits fallback; samples containing no 4–8 digit run yield no pattern; the literal-anchor candidate is format-specific by construction and will not catch a bank that rewords its messages.
 
@@ -165,13 +194,17 @@ bias of §4.2 (any message arriving during a window would be relayed).
 
 | Setting | Default | Notes |
 |---|---|---|
-| Whitelisted numbers | empty | Add/remove list. Normalized on save. Empty whitelist = app relays nothing, ever. |
+| Whitelisted numbers | empty | Entries are added **only via the system contact picker** — never typed manually — so a mistyped digit cannot silently break triggering or, worse, send an OTP to a wrong number. The contact's display name is captured at pick time (via the picker's temporary read grant; no READ_CONTACTS permission) and shown in the list. Numbers are normalized on save. Removal is free-form. Empty whitelist = app relays nothing, ever. |
 | Trigger keyword | `OTP` | Exact-match, case-insensitive, trimmed. |
 | Window duration | 10 minutes | |
-| OTP detection regex | see §4.1 | Advanced field, validated on input; can be derived from pasted samples via the Pattern tab (§4.4) |
+| OTP detection patterns | one entry: the default regex of §4.1 | Labeled pattern list per §4.3 — read-only rows with explicit edit/add/remove actions; new entries can be derived from pasted samples via the Pattern tab (§4.4) |
 | Service enabled | on | Master toggle for the relay service. Turning it off stops the foreground service and closes any open window, dropping a pending relay (logged; no further send attempts). |
 
-The screen also shows current status at a glance: whether the service is running and whether a window is currently open (and when it expires).
+The screen also shows current status at a glance: whether the service is running and whether a window is currently open (and when it expires). Until acknowledged, a prominent warning instructs the installer to switch the phone to non-RCS mode (§2.2).
+
+**Trigger verification (per whitelist entry):** since RCS state cannot be detected programmatically (§2.2), each whitelisted entry offers a "Verify" action that tests the property that actually matters — whether triggers from that phone arrive as SMS. The flow instructs the installer to send the trigger keyword from that phone and listens for up to 2 minutes: if a window opens (or an in-flight relay is extended) owned by that number, the entry is verified — green confirmation; on timeout, a red warning points at RCS as the likely cause with a retry option. The explicit flow uses the real pipeline: the test trigger opens a genuine window and sends the §3.4 ack, doubling as end-to-end confirmation for both installer and requester.
+
+Verification is **implicit and persistent**, not ceremony-dependent: the app permanently records every number whose trigger has actually been observed (any accepted or extending trigger, whether sent during the verification flow or in ordinary use), and the "Verify" action is only offered for numbers not yet proven. Once a trigger from a number has worked even once, the button disappears — proof is proof, however it was obtained.
 
 ## 6. Architecture & tech choices
 
@@ -221,7 +254,7 @@ Notably **not required**: `READ_SMS` — the app never reads the SMS inbox, only
 - Play Store distribution and its SMS-permission policy compliance
 - SIM selection UI (system default SMS SIM is always used)
 - Encryption (SMS is plaintext by nature)
-- Confirmation/status SMSes to requesters (the in-app history is the record of what happened)
+- Status SMSes beyond the trigger ack — no timeout notices, no relay-success confirmations (the in-app history is the record of what happened)
 - Cloud sync or export of the relay history — it is on-device only, pruned manually via the clear-old-entries button
 - iOS / cross-platform
 

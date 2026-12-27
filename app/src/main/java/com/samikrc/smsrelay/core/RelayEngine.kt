@@ -22,13 +22,15 @@ class RelayEngine(
      * @property whitelist normalized phone numbers allowed to trigger relays
      * @property triggerKeyword exact message body (trimmed, case-insensitive) that opens a window
      * @property windowDurationMillis how long a window stays open, in milliseconds
-     * @property otpRegex classification regex deciding whether an SMS is OTP-looking
+     * @property otpPatterns classification patterns deciding whether an SMS is OTP-looking;
+     *           a match by ANY entry suffices (spec §4.3). An empty list matches nothing —
+     *           windows still open but no SMS is ever relayed.
      */
     data class Config(
         val whitelist: Set<String> = emptySet(),
         val triggerKeyword: String = DEFAULT_TRIGGER,
         val windowDurationMillis: Long = DEFAULT_WINDOW_MILLIS,
-        val otpRegex: Regex = DEFAULT_OTP_REGEX,
+        val otpPatterns: List<Regex> = listOf(DEFAULT_OTP_REGEX),
     )
 
     /**
@@ -93,6 +95,13 @@ class RelayEngine(
 
         /** A window was opened or replaced by a valid trigger. Informational — log/persist. */
         data object WindowOpened : Effect
+
+        /**
+         * Send the trigger acknowledgment back to the requester (spec §3.4).
+         * Best-effort: the caller makes one attempt and ignores failure.
+         * @property to normalized number of the requester who triggered the window
+         */
+        data class SendAck(val to: String) : Effect
 
         /**
          * The owner re-triggered while their OTP was in flight; the retry deadline
@@ -176,8 +185,8 @@ class RelayEngine(
      * Processes one incoming SMS according to the classification pipeline of
      * spec §3.1: whitelisted trigger -> open/replace window (or extend the
      * deadline of an in-flight relay); whitelisted non-trigger -> ignore;
-     * non-whitelisted during open window + OTP match -> relay; everything else
-     * -> ignore.
+     * non-whitelisted during open window + OTP match (any configured pattern)
+     * -> relay; everything else -> ignore.
      *
      * @param sender originating number or alphanumeric sender ID as received
      * @param body full message body
@@ -211,7 +220,7 @@ class RelayEngine(
                 state = State.WindowOpen(window)
                 return Result(
                     Outcome.TRIGGER_ACCEPTED,
-                    expiryEffects + Effect.WindowOpened,
+                    expiryEffects + Effect.WindowOpened + Effect.SendAck(window.owner),
                 )
             }
             return Result(Outcome.IGNORED_WHITELISTED_NON_TRIGGER, expiryEffects)
@@ -220,7 +229,7 @@ class RelayEngine(
         return when (val s = state) {
             is State.Idle -> Result(Outcome.IGNORED_NOT_WHITELISTED_NO_WINDOW, expiryEffects)
             is State.WindowOpen -> {
-                if (!config.otpRegex.containsMatchIn(body)) {
+                if (config.otpPatterns.none { it.containsMatchIn(body) }) {
                     Result(Outcome.IGNORED_NOT_OTP, expiryEffects)
                 } else {
                     state = State.Relaying(

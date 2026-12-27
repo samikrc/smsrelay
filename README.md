@@ -16,9 +16,9 @@ The app is a silent observer: it never intercepts, deletes, or swallows messages
 Key properties:
 
 - **On-demand pull model** — nothing is relayed unless explicitly requested by a whitelisted number. No blanket forwarding of your private messages.
-- **Whitelist-gated** — only pre-configured phone numbers can trigger a relay. Messages from whitelisted numbers are treated as commands, never relayed themselves.
-- **Silent** — no confirmation or status SMSes are sent; no SMS balance is wasted.
-- **Strict OTP detection** — configurable regex, strict by default to avoid burning the relay window on junk.
+- **Whitelist-gated** — only pre-configured phone numbers can trigger a relay; entries are added from your contacts (never typed, so no mistyped numbers). Messages from whitelisted numbers are treated as commands, never relayed themselves.
+- **Ack on trigger** — the requester gets one confirmation SMS when their trigger is accepted (varied wording, addressed to their first name from your contacts); nothing else is sent. If no OTP patterns are configured, the ack warns that nothing can be relayed.
+- **Strict OTP detection** — a list of labeled regex patterns (one per bank, typically); a message matching any entry counts. Strict by default to avoid burning the relay window on junk, with a sample-driven pattern generator in the Pattern tab.
 - **No internet permission** — SMS in, SMS out, nothing else. OTPs physically cannot leak to any server.
 
 For the complete behavioral specification, edge cases, and architecture, see [docs/spec.md](docs/spec.md).
@@ -44,7 +44,7 @@ adb install app/build/outputs/apk/debug/smsrelay-debug.apk
 Phone and computer must be on the same network. No cable required.
 
 1. On the phone: enable **Developer options**, then enable **Wireless debugging** inside Developer options.
-2. On the phone: tap **Pair device with pairing code** — note the IP:port and 6-digit code.
+2. Click on  **Wireless debugging**, then tap **Pair device with pairing code** — note the IP:port and 6-digit code.
 3. Pair and connect from the computer:
 
 ```bash
@@ -61,10 +61,11 @@ Copy `app/build/outputs/apk/debug/smsrelay-debug.apk` to the phone (Drive, email
 
 ### First-launch setup
 
+0. **You, the person installing the app, must switch this phone to non-RCS mode** (Google Messages → Settings → RCS chats → off). This is critical and non-optional: triggers must arrive as plain SMS, and Android gives apps no way to even detect RCS state — a trigger sent over RCS is silently invisible. Doing it on the relay phone is the one-step solution: every sender then falls back to SMS automatically, no cooperation needed from family members. (Bank OTPs are always plain SMS, so the relay itself is unaffected either way.)
 1. Grant the requested permissions: SMS (receive/send) and notifications.
 2. When prompted, exempt the app from battery optimization — required for reliable background operation; without it Android will eventually kill relays silently.
-3. In the **Settings** tab: add whitelisted numbers (the numbers family members will trigger from), adjust trigger keyword / window duration / OTP regex if needed.
-4. Test: send `OTP` from a whitelisted phone, watch the status line show the open window, then have any OTP SMS arrive within the window.
+3. In the **Settings** tab: pick whitelisted numbers from contacts (the numbers family members will trigger from), adjust trigger keyword / window duration if needed, and review the OTP detection patterns — add bank-specific ones via the **Pattern** tab.
+4. Test: send `OTP` from a whitelisted phone — you should receive the ack SMS within a few seconds and the status line should show the open window; then have any OTP SMS arrive within the window. **No ack = the trigger never arrived as SMS** — check the RCS step.
 
 ## Development
 
@@ -96,6 +97,6 @@ adb logcat | grep -i smsrelay                              # watch logs during t
 ### Notes for developers
 
 - The relay logic is implemented as a pure, testable state machine (`core/RelayEngine.kt`), independent of Android framework classes. See `docs/spec.md` §3 for the state machine definition before modifying relay behavior.
-- OTP detection is a configurable regex stored in settings; the strict default is `(?i)(?=.*\botp\b)(?=.*\b\d{4,8}\b).*`. Tune it against real samples before loosening.
+- OTP detection uses a list of regex patterns stored in settings; a match by any entry suffices and an empty list matches nothing (strict — acks warn the requester). The seeded default is `(?i)(?=.*\botp\b)(?=.*\b\d{4,8}\b).*`. Test additions against real samples in the Pattern tab before trusting them.
 - Reliability depends on the foreground service + boot receiver. Do not remove the persistent notification — without it, Android will eventually kill or hibernate the app and relays will silently stop.
 - For Maven people: Gradle is the only viable build system for Android (the Compose compiler is a Gradle-only plugin). Rough mapping — `dependencies {}` ≈ `<dependencies>`, `./gradlew test` ≈ `mvn test`, `./gradlew assembleDebug` ≈ `mvn package`, `gradle.properties` ≈ `settings.xml`/`-D` properties.

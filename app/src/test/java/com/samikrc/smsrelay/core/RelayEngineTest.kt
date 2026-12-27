@@ -45,6 +45,49 @@ class RelayEngineTest {
     }
 
     @Test
+    fun `accepted trigger sends ack to requester`() {
+        val e = engine()
+        val r = e.onSmsReceived(wife, "OTP", now = 1000)
+        val ack = r.effects.filterIsInstance<Effect.SendAck>().single()
+        assertEquals(wifeNormalized, ack.to)
+    }
+
+    @Test
+    fun `non-trigger messages never send ack`() {
+        val e = engine()
+        val r = e.onSmsReceived(wife, "hello", now = 1000)
+        assertTrue(r.effects.none { it is Effect.SendAck })
+    }
+
+    @Test
+    fun `a message matching any configured pattern is relayed`() {
+        val e = RelayEngine(
+            RelayEngine.Config(
+                whitelist = setOf(wife),
+                otpPatterns = listOf(Regex("(?i)hdfc"), Regex("(?i)icici")),
+            )
+        )
+        e.onSmsReceived(wife, "OTP", now = 1000)
+        val r = e.onSmsReceived(bank, "Your ICICI transaction code is 4321", now = 2000)
+        assertEquals(Outcome.OTP_MATCHED_RELAYING, r.outcome)
+    }
+
+    @Test
+    fun `empty pattern list never matches but windows still open`() {
+        val e = RelayEngine(
+            RelayEngine.Config(
+                whitelist = setOf(wife),
+                otpPatterns = emptyList(),
+            )
+        )
+        val trigger = e.onSmsReceived(wife, "OTP", now = 1000)
+        assertEquals(Outcome.TRIGGER_ACCEPTED, trigger.outcome)
+        val r = e.onSmsReceived(bank, otpSms, now = 2000)
+        assertEquals(Outcome.IGNORED_NOT_OTP, r.outcome)
+        assertTrue(e.state is State.WindowOpen)
+    }
+
+    @Test
     fun `trigger is case-insensitive and trims whitespace`() {
         val e = engine()
         assertEquals(Outcome.TRIGGER_ACCEPTED, e.onSmsReceived(wife, "otp", 0).outcome)

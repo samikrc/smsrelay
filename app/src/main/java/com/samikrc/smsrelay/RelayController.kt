@@ -6,12 +6,17 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.samikrc.smsrelay.core.AckMessage
+import com.samikrc.smsrelay.core.PhoneNumber
 import com.samikrc.smsrelay.core.RelayEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -54,12 +59,21 @@ class RelayController private constructor() {
     private var reportedParts = 0
     private var lastAttemptAt = 0L
 
+    private val _stateFlow = MutableStateFlow<RelayEngine.State>(RelayEngine.State.Idle)
+
+    /**
+     * Observable engine state for the UI. Emits on every engine mutation
+     * (SMS processed, window opened/closed/expired, relay progress) so the
+     * status card updates instantly instead of polling.
+     */
+    val stateFlow: StateFlow<RelayEngine.State> = _stateFlow.asStateFlow()
+
     /**
      * Main entry point for every incoming SMS, called by [SMSReceiver].
      *
      * Reloads settings, refreshes engine config, runs the classification
      * pipeline, executes the resulting effects and persists state. Does nothing
-     * if the service is disabled or the stored regex is invalid.
+     * if the service is disabled.
      *
      * @param context any context
      * @param sender originating address exactly as delivered by the framework
@@ -72,20 +86,24 @@ class RelayController private constructor() {
             try {
                 mutex.withLock {
                     val appContext = context.applicationContext
-                    val settings = SettingsRepository(appContext).current()
+                    val settingsRepo = SettingsRepository(appContext)
+                    val settings = settingsRepo.current()
                     if (!settings.serviceEnabled) {
                         disable(appContext)
                         return@withLock
                     }
-                    val config = settings.toEngineConfig() ?: run {
-                        RelayLog.log(appContext, "relay impossible: invalid OTP regex in settings")
-                        return@withLock
-                    }
-                    val engine = ensureEngine(appContext, config)
+                    val engine = ensureEngine(appContext, settings.toEngineConfig())
                     val pendingBefore = (engine.state as? RelayEngine.State.Relaying)?.pending
                     val now = System.currentTimeMillis()
                     val result = engine.onSmsReceived(sender, body, now)
                     RelayLog.log(appContext, "sms from ...${sender.takeLast(4)}: ${result.outcome}")
+                    // Proof is proof however obtained (spec §5): any observed trigger
+                    // permanently retires the Verify action for that number.
+                    if (result.outcome == RelayEngine.Outcome.TRIGGER_ACCEPTED ||
+                        result.outcome == RelayEngine.Outcome.TRIGGER_EXTENDED
+                    ) {
+                        settingsRepo.markSenderProven(PhoneNumber.normalize(sender))
+                    }
                     executeEffects(appContext, engine, result.effects, pendingBefore)
                     persistState(appContext, engine)
                 }
@@ -160,14 +178,11 @@ class RelayController private constructor() {
                     disable(appContext)
                     return@withLock
                 }
-                val config = settings.toEngineConfig()
-                val engine = if (config != null) ensureEngine(appContext, config) else engine ?: return@withLock
+                val engine = ensureEngine(appContext, settings.toEngineConfig())
                 val now = System.currentTimeMillis()
                 val pendingBefore = (engine.state as? RelayEngine.State.Relaying)?.pending
                 executeEffects(appContext, engine, engine.expireIfNeeded(now), pendingBefore)
-                // An invalid stored regex makes relaying impossible, but an open
-                // window must still expire rather than linger forever.
-                if (config != null) maybeRetry(appContext, engine, now)
+                maybeRetry(appContext, engine, now)
                 persistState(appContext, engine)
             }
         }
@@ -191,8 +206,7 @@ class RelayController private constructor() {
                     disable(appContext)
                     return@withLock
                 }
-                val config = settings.toEngineConfig()
-                val engine = if (config != null) ensureEngine(appContext, config) else engine ?: return@withLock
+                val engine = ensureEngine(appContext, settings.toEngineConfig())
                 val pendingBefore = (engine.state as? RelayEngine.State.Relaying)?.pending
                 executeEffects(appContext, engine, engine.expireIfNeeded(System.currentTimeMillis()), pendingBefore)
                 persistState(appContext, engine)
@@ -314,6 +328,7 @@ class RelayController private constructor() {
     }
 
     private suspend fun persistState(context: Context, engine: RelayEngine) {
+        _stateFlow.value = engine.state
         context.stateStore.edit { prefs ->
             when (val s = engine.state) {
                 is RelayEngine.State.Idle -> prefs.clear()
@@ -377,6 +392,7 @@ class RelayController private constructor() {
                 is RelayEngine.Effect.SendSms -> executeSend(context, effect.to, effect.body)
                 is RelayEngine.Effect.WindowOpened ->
                     RelayLog.log(context, "window opened for ...${ownerSuffix(engine)}")
+                is RelayEngine.Effect.SendAck -> sendAck(context, effect.to)
                 is RelayEngine.Effect.WindowExtended ->
                     RelayLog.log(context, "window extended for ...${ownerSuffix(engine)}")
                 is RelayEngine.Effect.WindowClosedByRelay ->
@@ -390,6 +406,27 @@ class RelayController private constructor() {
                 is RelayEngine.Effect.RelayDropped ->
                     RelayLog.log(context, "pending relay dropped")
             }
+        }
+    }
+
+    // Best-effort ack (spec §3.4): one attempt, own token so its send-result
+    // callbacks never touch the relay's activeToken aggregation, no retry.
+    // Normal acks are one of four variations addressed to the requester's first
+    // name from their whitelist entry; the fixed warning variant is sent when no
+    // detection patterns are configured — the requester must not wait for a
+    // relay that can never happen.
+    private suspend fun sendAck(context: Context, to: String) {
+        val settings = SettingsRepository(context).current()
+        val message = if (settings.compiledOtpPatterns().isEmpty()) {
+            ACK_MESSAGE_NO_PATTERNS
+        } else {
+            val name = settings.whitelist.firstOrNull { PhoneNumber.matches(it.number, to) }?.name.orEmpty()
+            AckMessage.compose(name)
+        }
+        runCatching {
+            SMSSender.send(context, to, message, UUID.randomUUID().toString())
+        }.onFailure {
+            scope.launch { RelayLog.log(context, "ack send threw: ${it.javaClass.simpleName}") }
         }
     }
 
@@ -426,6 +463,9 @@ class RelayController private constructor() {
     }
 
     companion object {
+        /** Ack variant sent when no OTP detection patterns are configured (spec §3.4). */
+        const val ACK_MESSAGE_NO_PATTERNS = "Ack: however no SMS would be sent - no matching rule"
+
         /** Process-wide singleton instance. */
         val instance: RelayController by lazy { RelayController() }
     }
