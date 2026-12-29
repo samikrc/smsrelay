@@ -24,19 +24,25 @@ private val Context.dataStore by preferencesDataStore(name = "settings")
  *           time, for list display only; blank for entries migrated from before
  *           names were stored
  * @property number normalized phone number — the only value matching logic uses
+ * @property subscribedPatternIds ids of the OTP patterns this contact may
+ *           receive (spec §4.3); empty means nothing is ever relayed to them
  */
 data class WhitelistEntry(
     val name: String = "",
     val number: String,
+    val subscribedPatternIds: Set<String> = emptySet(),
 )
 
 /**
  * One OTP detection pattern (spec §4.3).
  *
- * @property label optional user-facing name (e.g. "HDFC"), blank when unnamed
- * @property pattern regex source; a message matching any entry is OTP-looking
+ * @property id stable internal identity — subscriptions reference this, so
+ *           editing the label or regex never drops assignments
+ * @property label mandatory user-facing name (e.g. "HDFC")
+ * @property pattern regex source; a message matching any subscribed entry is OTP-looking
  */
 data class OTPPattern(
+    val id: String,
     val label: String = "",
     val pattern: String,
 )
@@ -58,7 +64,13 @@ data class Settings(
     val whitelist: Set<WhitelistEntry> = emptySet(),
     val triggerKeyword: String = RelayEngine.DEFAULT_TRIGGER,
     val windowDurationMillis: Long = RelayEngine.DEFAULT_WINDOW_MILLIS,
-    val otpPatterns: List<OTPPattern> = listOf(OTPPattern(pattern = RelayEngine.DEFAULT_OTP_REGEX.pattern)),
+    val otpPatterns: List<OTPPattern> = listOf(
+        OTPPattern(
+            id = RelayEngine.DEFAULT_OTP_ID,
+            label = SettingsRepository.DEFAULT_PATTERN_LABEL,
+            pattern = RelayEngine.DEFAULT_OTP_REGEX.pattern,
+        ),
+    ),
     val serviceEnabled: Boolean = true,
     val rcsWarningDismissed: Boolean = false,
 ) {
@@ -73,7 +85,8 @@ data class Settings(
      * @return compiled regexes for all valid entries, possibly empty
      */
     fun compiledOtpPatterns(): List<Regex> = otpPatterns.mapNotNull { entry ->
-        if (entry.pattern.isBlank()) null else runCatching { Regex(entry.pattern) }.getOrNull()
+        if (entry.pattern.isBlank()) null
+        else runCatching { Regex(entry.pattern, RegexOption.DOT_MATCHES_ALL) }.getOrNull()
     }
 
     /**
@@ -89,7 +102,13 @@ data class Settings(
         whitelist = whitelist.map { it.number }.toSet(),
         triggerKeyword = triggerKeyword,
         windowDurationMillis = windowDurationMillis,
-        otpPatterns = compiledOtpPatterns(),
+        otpPatterns = otpPatterns.mapNotNull { entry ->
+            if (entry.pattern.isBlank()) null
+            else runCatching {
+                RelayEngine.OTPRule(entry.id, Regex(entry.pattern, RegexOption.DOT_MATCHES_ALL))
+            }.getOrNull()
+        },
+        subscriptions = whitelist.associate { it.number to it.subscribedPatternIds },
     )
 }
 
@@ -140,8 +159,22 @@ class SettingsRepository(private val context: Context) {
             triggerKeyword = prefs[Keys.TRIGGER] ?: RelayEngine.DEFAULT_TRIGGER,
             windowDurationMillis = prefs[Keys.WINDOW_MS] ?: RelayEngine.DEFAULT_WINDOW_MILLIS,
             otpPatterns = decodePatterns(prefs[Keys.OTP_PATTERNS])
-                ?: prefs[Keys.LEGACY_REGEX]?.let { listOf(OTPPattern(pattern = it)) }
-                ?: listOf(OTPPattern(pattern = RelayEngine.DEFAULT_OTP_REGEX.pattern)),
+                ?: prefs[Keys.LEGACY_REGEX]?.let {
+                    listOf(
+                        OTPPattern(
+                            id = RelayEngine.DEFAULT_OTP_ID,
+                            label = DEFAULT_PATTERN_LABEL,
+                            pattern = it,
+                        ),
+                    )
+                }
+                ?: listOf(
+                    OTPPattern(
+                        id = RelayEngine.DEFAULT_OTP_ID,
+                        label = DEFAULT_PATTERN_LABEL,
+                        pattern = RelayEngine.DEFAULT_OTP_REGEX.pattern,
+                    ),
+                ),
             serviceEnabled = prefs[Keys.ENABLED] ?: true,
             rcsWarningDismissed = prefs[Keys.RCS_WARNING_DISMISSED] ?: false,
         )
@@ -174,6 +207,8 @@ class SettingsRepository(private val context: Context) {
             val entry = WhitelistEntry(
                 name = name.ifBlank { existing?.name.orEmpty() },
                 number = normalized,
+                // Re-picking a known contact must not wipe its subscriptions.
+                subscribedPatternIds = existing?.subscribedPatternIds.orEmpty(),
             )
             val without = if (existing != null) current - existing else current
             prefs[Keys.WHITELIST_ENTRIES] = encodeWhitelist(without + entry)
@@ -203,12 +238,28 @@ class SettingsRepository(private val context: Context) {
      * @param pattern regex source
      */
     suspend fun addOtpPattern(label: String, pattern: String) {
-        if (!isValidPattern(pattern)) return
+        if (!isValidLabel(label) || !isValidPattern(pattern)) return
         context.dataStore.edit { prefs ->
             val current = decodePatterns(prefs[Keys.OTP_PATTERNS])
-                ?: prefs[Keys.LEGACY_REGEX]?.let { listOf(OTPPattern(pattern = it)) }
-                ?: listOf(OTPPattern(pattern = RelayEngine.DEFAULT_OTP_REGEX.pattern))
-            prefs[Keys.OTP_PATTERNS] = encodePatterns(current + OTPPattern(label.trim(), pattern))
+                ?: prefs[Keys.LEGACY_REGEX]?.let {
+                    listOf(
+                        OTPPattern(
+                            id = RelayEngine.DEFAULT_OTP_ID,
+                            label = DEFAULT_PATTERN_LABEL,
+                            pattern = it,
+                        ),
+                    )
+                }
+                ?: listOf(
+                    OTPPattern(
+                        id = RelayEngine.DEFAULT_OTP_ID,
+                        label = DEFAULT_PATTERN_LABEL,
+                        pattern = RelayEngine.DEFAULT_OTP_REGEX.pattern,
+                    ),
+                )
+            prefs[Keys.OTP_PATTERNS] = encodePatterns(
+                current + OTPPattern(java.util.UUID.randomUUID().toString(), label.trim(), pattern),
+            )
         }
     }
 
@@ -221,12 +272,15 @@ class SettingsRepository(private val context: Context) {
      * @param pattern new regex source
      */
     suspend fun updateOtpPattern(index: Int, label: String, pattern: String) {
-        if (!isValidPattern(pattern)) return
+        if (!isValidLabel(label) || !isValidPattern(pattern)) return
         context.dataStore.edit { prefs ->
             val current = decodePatterns(prefs[Keys.OTP_PATTERNS]) ?: return@edit
             if (index !in current.indices) return@edit
             prefs[Keys.OTP_PATTERNS] = encodePatterns(
-                current.toMutableList().apply { set(index, OTPPattern(label.trim(), pattern)) },
+                current.toMutableList().apply {
+                    // The id survives the edit — subscriptions reference it, not the label.
+                    set(index, current[index].copy(label = label.trim(), pattern = pattern))
+                },
             )
         }
     }
@@ -241,7 +295,34 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { prefs ->
             val current = decodePatterns(prefs[Keys.OTP_PATTERNS]) ?: return@edit
             if (index !in current.indices) return@edit
+            val removedId = current[index].id
             prefs[Keys.OTP_PATTERNS] = encodePatterns(current.toMutableList().apply { removeAt(index) })
+            // Deleting a pattern implicitly unassigns it from every contact (spec §4.3).
+            decodeWhitelist(prefs[Keys.WHITELIST_ENTRIES])?.let { entries ->
+                if (entries.any { removedId in it.subscribedPatternIds }) {
+                    prefs[Keys.WHITELIST_ENTRIES] = encodeWhitelist(
+                        entries.map { it.copy(subscribedPatternIds = it.subscribedPatternIds - removedId) }.toSet(),
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Replaces a contact's pattern subscriptions (spec §4.3).
+     *
+     * @param number normalized number of the contact (exact match as stored)
+     * @param patternIds ids of the patterns the contact may receive
+     */
+    suspend fun setSubscriptions(number: String, patternIds: Set<String>) {
+        context.dataStore.edit { prefs ->
+            val current = decodeWhitelist(prefs[Keys.WHITELIST_ENTRIES])
+                ?: (prefs[Keys.LEGACY_WHITELIST] ?: emptySet())
+                    .map { WhitelistEntry(number = it) }.toSet()
+            if (current.none { it.number == number }) return@edit
+            prefs[Keys.WHITELIST_ENTRIES] = encodeWhitelist(
+                current.map { if (it.number == number) it.copy(subscribedPatternIds = patternIds) else it }.toSet(),
+            )
         }
     }
 
@@ -251,7 +332,7 @@ class SettingsRepository(private val context: Context) {
      * @param keyword new trigger keyword; stored trimmed
      */
     suspend fun setTriggerKeyword(keyword: String) {
-        if (keyword.isBlank()) return
+        if (!isValidTriggerKeyword(keyword)) return
         context.dataStore.edit { it[Keys.TRIGGER] = keyword.trim() }
     }
 
@@ -261,6 +342,7 @@ class SettingsRepository(private val context: Context) {
      * @param millis window duration in milliseconds
      */
     suspend fun setWindowDuration(millis: Long) {
+        if (!isValidWindowDuration(millis)) return
         context.dataStore.edit { it[Keys.WINDOW_MS] = millis }
     }
 
@@ -306,10 +388,56 @@ class SettingsRepository(private val context: Context) {
         fun isValidPattern(pattern: String): Boolean =
             pattern.isNotBlank() && runCatching { Regex(pattern) }.isSuccess
 
+        /**
+         * Tests whether a trigger keyword is acceptable (spec §5): non-blank
+         * and a single word — no internal whitespace, so a phrase cannot
+         * silently become the trigger.
+         *
+         * @param keyword candidate keyword
+         * @return true if the trimmed keyword is one word
+         */
+        fun isValidTriggerKeyword(keyword: String): Boolean {
+            val trimmed = keyword.trim()
+            return trimmed.isNotEmpty() && trimmed.none { it.isWhitespace() }
+        }
+
+        /**
+         * Tests whether a window duration is acceptable (spec §5): strictly
+         * between 1 and 15 minutes, in whole minutes (i.e. 2–14).
+         *
+         * @param millis candidate duration in milliseconds
+         * @return true if the duration is a whole-minute value in 2..14 minutes
+         */
+        fun isValidWindowDuration(millis: Long): Boolean =
+            millis % 60_000L == 0L && (millis / 60_000L) in MIN_WINDOW_MINUTES..MAX_WINDOW_MINUTES
+
+        /** Minimum allowed window duration in whole minutes (strictly > 1, spec §5). */
+        const val MIN_WINDOW_MINUTES = 2L
+
+        /** Maximum allowed window duration in whole minutes (strictly < 15, spec §5). */
+        const val MAX_WINDOW_MINUTES = 14L
+
+        /**
+         * Tests whether a label is acceptable to save — labels are mandatory
+         * since contacts subscribe by pattern label (spec §4.3).
+         *
+         * @param label candidate label
+         * @return true if the label is non-blank
+         */
+        fun isValidLabel(label: String): Boolean = label.isNotBlank()
+
+        /** Label seeded onto the default pattern and migrated pre-label entries. */
+        const val DEFAULT_PATTERN_LABEL = "Default OTP"
+
         private fun encodeWhitelist(entries: Set<WhitelistEntry>): String {
             val array = JSONArray()
             entries.forEach { entry ->
-                array.put(JSONObject().put("name", entry.name).put("number", entry.number))
+                array.put(
+                    JSONObject()
+                        .put("name", entry.name)
+                        .put("number", entry.number)
+                        .put("subscribed", JSONArray(entry.subscribedPatternIds.toList())),
+                )
             }
             return array.toString()
         }
@@ -320,7 +448,13 @@ class SettingsRepository(private val context: Context) {
                 val array = JSONArray(json)
                 (0 until array.length()).map { i ->
                     val obj = array.getJSONObject(i)
-                    WhitelistEntry(obj.optString("name", ""), obj.getString("number"))
+                    val subscribed = obj.optJSONArray("subscribed")
+                    WhitelistEntry(
+                        name = obj.optString("name", ""),
+                        number = obj.getString("number"),
+                        subscribedPatternIds = if (subscribed == null) emptySet() else
+                            (0 until subscribed.length()).map { subscribed.getString(it) }.toSet(),
+                    )
                 }.toSet()
             }.getOrNull()
         }
@@ -328,7 +462,12 @@ class SettingsRepository(private val context: Context) {
         private fun encodePatterns(entries: List<OTPPattern>): String {
             val array = JSONArray()
             entries.forEach { entry ->
-                array.put(JSONObject().put("label", entry.label).put("pattern", entry.pattern))
+                array.put(
+                    JSONObject()
+                        .put("id", entry.id)
+                        .put("label", entry.label)
+                        .put("pattern", entry.pattern),
+                )
             }
             return array.toString()
         }
@@ -339,7 +478,13 @@ class SettingsRepository(private val context: Context) {
                 val array = JSONArray(json)
                 (0 until array.length()).map { i ->
                     val obj = array.getJSONObject(i)
-                    OTPPattern(obj.optString("label", ""), obj.getString("pattern"))
+                    // Pre-id data gets a deterministic id so subscriptions stay
+                    // consistent across reads until the next write persists it.
+                    OTPPattern(
+                        id = obj.optString("id", "legacy-$i"),
+                        label = obj.optString("label", ""),
+                        pattern = obj.getString("pattern"),
+                    )
                 }
             }.getOrNull()
         }

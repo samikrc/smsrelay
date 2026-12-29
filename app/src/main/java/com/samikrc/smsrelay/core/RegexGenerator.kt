@@ -39,11 +39,14 @@ object RegexGenerator {
      * @property selected the strictest passing candidate, or null if none passed
      * @property attempted all candidates tried, strictest first, with statistics
      * @property warnings human-readable notes — failures, fallbacks, empty input
+     * @property cardLast4 the card's last 4 digits shared by every positive sample
+     *           in a "card ending" context, or null when not detected (spec §4.4)
      */
     data class Result(
         val selected: Candidate?,
         val attempted: List<Candidate>,
         val warnings: List<String>,
+        val cardLast4: String? = null,
     )
 
     private val CURATED_KEYWORDS =
@@ -95,7 +98,7 @@ object RegexGenerator {
         digitRange(pos)?.let { (lo, hi) ->
             warnings += "Digits-only fallback offered: it matches any message containing a $lo-$hi " +
                 "digit number, so expect false positives. Prefer samples that share wording."
-            candidates += "(?i)(?=.*\\b\\d{$lo,$hi}\\b).*" to "Digits only (loose fallback)"
+            candidates += "(?is)(?=.*\\b\\d{$lo,$hi}\\b).*" to "Digits only (loose fallback)"
         }
 
         if (candidates.isEmpty()) {
@@ -111,7 +114,7 @@ object RegexGenerator {
             warnings += "No candidate matched every sample without matching a negative. " +
                 "Add more representative samples or edit the pattern manually."
         }
-        return Result(selected, attempted, warnings)
+        return Result(selected, attempted, warnings, cardLast4 = detectCardLast4(pos))
     }
 
     /**
@@ -133,7 +136,7 @@ object RegexGenerator {
                 if (!inAll) continue
                 // \W+ (not \s+) so punctuation between tokens — e.g. "8089. Valid" —
                 // does not break the anchor.
-                val pattern = "(?i)" + anchor.joinToString("\\W+") { tok ->
+                val pattern = "(?is)" + anchor.joinToString("\\W+") { tok ->
                     if (tok.all { it.isDigit() }) "\\d{${tok.length}}" else Regex.escape(tok)
                 }
                 return pattern to "Literal phrase shared by all samples"
@@ -179,7 +182,7 @@ object RegexGenerator {
      */
     private fun keywordLookahead(keywords: List<String>): String {
         val alternatives = keywords.joinToString("|") { Regex.escape(it) }
-        return "(?i)(?=.*\\b($alternatives)\\b)"
+        return "(?is)(?=.*\\b($alternatives)\\b)"
     }
 
     /**
@@ -233,6 +236,76 @@ object RegexGenerator {
     }
 
     /**
+     * Splits the Pattern tab's raw text into sample messages (spec §4.4).
+     *
+     * If the input contains at least one blank line, messages are separated by
+     * blank lines — so a single sample may span multiple lines. Otherwise the
+     * classic one-message-per-line convention applies.
+     *
+     * @param text raw field contents
+     * @return trimmed, non-empty sample messages
+     */
+    fun parseSamples(text: String): List<String> {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val blankLine = Regex("\\r?\\n\\s*\\r?\\n")
+        return if (blankLine.containsMatchIn(trimmed)) {
+            trimmed.split(blankLine).map { it.trim() }.filter { it.isNotEmpty() }
+        } else {
+            trimmed.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        }
+    }
+
+    /** "Card last 4" context: ending [with|in] <4 digits>, or xx<4 digits>. */
+    private val CARD_LAST4_CONTEXT = Regex(
+        "(?i)(?:ending(?:\\s+(?:with|in))?|xx+)\\s*[:.\\-]?\\s*(\\d{4})\\b",
+    )
+
+    /**
+     * Detects the card's last 4 digits shared by every positive sample in a
+     * card-ending phrase context (spec §4.4).
+     *
+     * @param positives sample messages
+     * @return the shared 4 digits, or null when any sample lacks one or they differ
+     */
+    fun detectCardLast4(positives: List<String>): String? {
+        if (positives.isEmpty()) return null
+        val found = positives.map { sample ->
+            CARD_LAST4_CONTEXT.find(sample)?.groupValues?.get(1) ?: return null
+        }
+        return found.distinct().singleOrNull()
+    }
+
+    /**
+     * Narrows [pattern] to messages containing the literal last-4 digits by
+     * inserting a lookahead `(?=.*\b<last4>\b)` after the case-insensitive flag.
+     *
+     * @param pattern regex source produced by this generator (or edited by the user)
+     * @param last4 the literal 4 digits to require
+     * @return the narrowed pattern; unchanged if the lookahead is already present
+     */
+    fun withCardLast4(pattern: String, last4: String): String {
+        val lookahead = "(?=.*\\b$last4\\b)"
+        if (pattern.contains(lookahead)) return pattern
+        val flagPrefix = when {
+            pattern.startsWith("(?is)") -> "(?is)"
+            pattern.startsWith("(?i)") -> "(?i)"
+            else -> ""
+        }
+        return flagPrefix + lookahead + pattern.removePrefix(flagPrefix)
+    }
+
+    /**
+     * Reverses [withCardLast4] — removes the literal lookahead if present.
+     *
+     * @param pattern regex source that may contain the last-4 lookahead
+     * @param last4 the literal 4 digits to stop requiring
+     * @return the pattern without the lookahead
+     */
+    fun withoutCardLast4(pattern: String, last4: String): String =
+        pattern.replace("(?=.*\\b$last4\\b)", "")
+
+    /**
      * Validates one candidate pattern against all samples.
      *
      * @param pattern regex source text
@@ -248,7 +321,7 @@ object RegexGenerator {
         positives: List<String>,
         negatives: List<String>,
     ): Candidate {
-        val regex = runCatching { Regex(pattern) }.getOrNull()
+        val regex = runCatching { Regex(pattern, RegexOption.DOT_MATCHES_ALL) }.getOrNull()
             ?: return Candidate(pattern, strategy, 0, positives.size, negatives.size, negatives.size)
         return Candidate(
             pattern = pattern,

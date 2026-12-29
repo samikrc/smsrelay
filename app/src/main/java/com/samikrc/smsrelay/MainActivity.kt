@@ -10,6 +10,7 @@ import android.os.PowerManager
 import android.provider.ContactsContract
 import android.provider.Settings as AndroidSettings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,6 +21,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -28,20 +31,26 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -64,9 +73,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -170,6 +181,9 @@ private enum class Tab(val label: String) {
 @Composable
 fun RelayApp(repo: SettingsRepository) {
     var tab by remember { mutableStateOf(Tab.SETTINGS) }
+    // Back from History/Pattern returns to Settings instead of exiting the app
+    // (spec §5); Back on Settings itself keeps the default exit behavior.
+    BackHandler(enabled = tab != Tab.SETTINGS) { tab = Tab.SETTINGS }
     Scaffold { padding ->
         Column(modifier = Modifier.padding(padding)) {
             TabRow(selectedTabIndex = tab.ordinal) {
@@ -182,7 +196,7 @@ fun RelayApp(repo: SettingsRepository) {
                 }
             }
             when (tab) {
-                Tab.SETTINGS -> SettingsTab(repo)
+                Tab.SETTINGS -> SettingsTab(repo, onOpenPatternTab = { tab = Tab.PATTERN })
                 Tab.HISTORY -> HistoryTab()
                 Tab.PATTERN -> PatternTab(repo)
             }
@@ -192,12 +206,15 @@ fun RelayApp(repo: SettingsRepository) {
 
 /**
  * Settings tab (spec §5): service toggle, whitelist management, trigger
- * keyword, window duration, OTP regex with validation, permission status.
+ * keyword, window duration, OTP pattern list, permission status.
  *
  * @param repo settings repository used for all reads and writes
+ * @param onOpenPatternTab switches to the Pattern tab — the only route to
+ *        adding a new detection pattern (spec §4.3)
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun SettingsTab(repo: SettingsRepository) {
+fun SettingsTab(repo: SettingsRepository, onOpenPatternTab: () -> Unit) {
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
     var loaded by remember { mutableStateOf<Settings?>(null) }
@@ -263,8 +280,16 @@ fun SettingsTab(repo: SettingsRepository) {
                 }
             }
         }
+        var editContact by remember { mutableStateOf<WhitelistEntry?>(null) }
+        val existingPatternIds = settings.otpPatterns.map { it.id }.toSet()
         settings.whitelist.sortedBy { it.number }.forEach { entry ->
             Row(verticalAlignment = Alignment.CenterVertically) {
+                if (entry.number !in provenSenders) {
+                    OutlinedIconButton(onClick = { verificationTarget = entry }) {
+                        Icon(Icons.Default.Check, contentDescription = "Verify")
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                }
                 Column(modifier = Modifier.weight(1f)) {
                     if (entry.name.isNotBlank()) {
                         Text(entry.name, style = MaterialTheme.typography.bodyMedium)
@@ -276,16 +301,57 @@ fun SettingsTab(repo: SettingsRepository) {
                     } else {
                         Text(entry.number, fontFamily = FontFamily.Monospace)
                     }
-                }
-                if (entry.number !in provenSenders) {
-                    OutlinedButton(onClick = { verificationTarget = entry }) {
-                        Text("Verify")
+                    val assignedLabels = settings.otpPatterns
+                        .filter { it.id in entry.subscribedPatternIds }
+                        .map { it.label.ifBlank { "(unnamed)" } }
+                    if (assignedLabels.isNotEmpty()) {
+                        // Tonal pills, deliberately not button-shaped: these are
+                        // tags showing assigned banks, not actions.
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            assignedLabels.forEach { label ->
+                                Surface(
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                    shape = RoundedCornerShape(6.dp),
+                                ) {
+                                    Text(
+                                        label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            "Edit to assign Bank OTP relay",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFFF5252),
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     }
                 }
-                OutlinedButton(onClick = { scope.launch { repo.removeFromWhitelist(entry.number) } }) {
-                    Text("Remove")
+                OutlinedIconButton(onClick = { editContact = entry }) {
+                    Icon(Icons.Default.Edit, contentDescription = "Edit subscriptions")
+                }
+                OutlinedIconButton(onClick = { scope.launch { repo.removeFromWhitelist(entry.number) } }) {
+                    Icon(Icons.Default.Delete, contentDescription = "Delete contact")
                 }
             }
+        }
+        editContact?.let { target ->
+            ContactEditDialog(
+                entry = target,
+                patterns = settings.otpPatterns,
+                onDismiss = { editContact = null },
+                onSave = { ids ->
+                    scope.launch { repo.setSubscriptions(target.number, ids) }
+                    editContact = null
+                },
+            )
         }
         verificationTarget?.let { target ->
             key(target) {
@@ -341,14 +407,23 @@ fun SettingsTab(repo: SettingsRepository) {
         // value would reset the field mid-edit every time the user's own keystroke
         // is persisted (the stored form is trimmed, so typing "OTP please" broke).
         var keyword by remember(loaded != null) { mutableStateOf(settings.triggerKeyword) }
+        val keywordValid = SettingsRepository.isValidTriggerKeyword(keyword)
         OutlinedTextField(
             value = keyword,
             onValueChange = {
                 keyword = it
-                scope.launch { repo.setTriggerKeyword(it) }
+                // Invalid input is shown but never saved — the previous valid
+                // keyword stays in effect (spec §5).
+                if (SettingsRepository.isValidTriggerKeyword(it)) {
+                    scope.launch { repo.setTriggerKeyword(it) }
+                }
             },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
+            isError = !keywordValid,
+            supportingText = {
+                if (!keywordValid) Text("Must be a single word — no spaces")
+            },
         )
 
         Text("Window duration (minutes)", style = MaterialTheme.typography.titleMedium)
@@ -360,16 +435,26 @@ fun SettingsTab(repo: SettingsRepository) {
         var minutes by remember(loaded != null) {
             mutableStateOf((settings.windowDurationMillis / 60000).toString())
         }
+        val minutesValid = minutes.toLongOrNull()
+            ?.let { SettingsRepository.isValidWindowDuration(it * 60 * 1000) } == true
         OutlinedTextField(
             value = minutes,
             onValueChange = {
                 minutes = it
                 it.toLongOrNull()?.let { m ->
-                    if (m in 1..120) scope.launch { repo.setWindowDuration(m * 60 * 1000) }
+                    if (SettingsRepository.isValidWindowDuration(m * 60 * 1000)) {
+                        scope.launch { repo.setWindowDuration(m * 60 * 1000) }
+                    }
                 }
             },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
+            isError = !minutesValid,
+            supportingText = {
+                if (!minutesValid) {
+                    Text("Enter whole minutes between 2 and 14 (must be > 1 and < 15)")
+                }
+            },
         )
 
         HorizontalDivider()
@@ -387,7 +472,8 @@ fun SettingsTab(repo: SettingsRepository) {
                 color = MaterialTheme.colorScheme.error,
             )
         }
-        // null = no dialog; -1 = adding a new entry; otherwise index of the entry being edited
+        // Index of the pattern being edited, null = no dialog open. Adding new
+        // patterns happens only in the Pattern tab (spec §4.3).
         var patternDialog by remember { mutableStateOf<Int?>(null) }
         settings.otpPatterns.forEachIndexed { index, entry ->
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -401,32 +487,26 @@ fun SettingsTab(repo: SettingsRepository) {
                         fontFamily = FontFamily.Monospace,
                     )
                 }
-                IconButton(onClick = { patternDialog = index }) {
+                OutlinedIconButton(onClick = { patternDialog = index }) {
                     Icon(Icons.Default.Edit, contentDescription = "Edit pattern")
                 }
-                OutlinedButton(onClick = { scope.launch { repo.removeOtpPattern(index) } }) {
-                    Text("Remove")
+                OutlinedIconButton(onClick = { scope.launch { repo.removeOtpPattern(index) } }) {
+                    Icon(Icons.Default.Delete, contentDescription = "Delete pattern")
                 }
             }
         }
-        OutlinedButton(onClick = { patternDialog = -1 }) { Text("Add pattern") }
+        OutlinedButton(onClick = onOpenPatternTab) { Text("Add pattern") }
 
         patternDialog?.let { index ->
             val editing = settings.otpPatterns.getOrNull(index)
-            if (index == -1 || editing != null) {
+            if (editing != null) {
                 PatternEditDialog(
-                    title = if (index == -1) "Add OTP pattern" else "Edit OTP pattern",
-                    initialLabel = editing?.label.orEmpty(),
-                    initialPattern = editing?.pattern.orEmpty(),
+                    title = "Edit OTP pattern",
+                    initialLabel = editing.label,
+                    initialPattern = editing.pattern,
                     onDismiss = { patternDialog = null },
                     onSave = { label, pattern ->
-                        scope.launch {
-                            if (index == -1) {
-                                repo.addOtpPattern(label, pattern)
-                            } else {
-                                repo.updateOtpPattern(index, label, pattern)
-                            }
-                        }
+                        scope.launch { repo.updateOtpPattern(index, label, pattern) }
                         patternDialog = null
                     },
                 )
@@ -602,8 +682,9 @@ fun HistoryTab() {
 /**
  * Pattern tab (spec §4.4): derives a detection regex from pasted sample SMSes.
  *
- * Users paste OTP samples (one per line) and optionally non-OTP messages that
- * must not match. Generation is deterministic and validated — the strictest
+ * Users paste OTP samples (one per line, or blank-line-separated blocks for
+ * multi-line messages — spec §4.4) and optionally non-OTP messages that must
+ * not match. Generation is deterministic and validated — the strictest
  * candidate matching every positive and no negative wins. The result is shown
  * in an editable field with a live match table, and only added to the pattern
  * list (with an optional label) on explicit "Add to OTP patterns" (spec §4.4).
@@ -629,30 +710,36 @@ fun PatternTab(repo: SettingsRepository) {
     ) {
         Text("Derive a detection pattern from samples", style = MaterialTheme.typography.titleMedium)
         Text(
-            "Paste a few real OTP messages, one per line. Optionally add messages that must NOT " +
+            "Paste a few real OTP messages, one per line — or separate messages with a blank " +
+                "line to include multi-line messages. Optionally add messages that must NOT " +
                 "match (spam, transaction alerts) to keep the pattern tight.",
             style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            "This is a local utility, nothing is sent to any server.",
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Bold,
         )
 
         OutlinedTextField(
             value = positives,
             onValueChange = { positives = it; savedMessage = null },
-            label = { Text("OTP sample messages (one per line)") },
+            label = { Text("OTP sample messages (one per line, or blank-line separated)") },
             modifier = Modifier.fillMaxWidth().height(160.dp),
             textStyle = MaterialTheme.typography.bodySmall,
         )
         OutlinedTextField(
             value = negatives,
             onValueChange = { negatives = it; savedMessage = null },
-            label = { Text("Must NOT match (optional, one per line)") },
+            label = { Text("Must NOT match (optional; same separation as above)") },
             modifier = Modifier.fillMaxWidth().height(100.dp),
             textStyle = MaterialTheme.typography.bodySmall,
         )
 
         Button(onClick = {
             val generated = com.samikrc.smsrelay.core.RegexGenerator.generate(
-                positives = positives.lines(),
-                negatives = negatives.lines(),
+                positives = com.samikrc.smsrelay.core.RegexGenerator.parseSamples(positives),
+                negatives = com.samikrc.smsrelay.core.RegexGenerator.parseSamples(negatives),
             )
             result = generated
             pattern = generated.selected?.pattern ?: ""
@@ -676,7 +763,35 @@ fun PatternTab(repo: SettingsRepository) {
                 textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
             )
 
-            MatchTable(pattern, positives.lines(), negatives.lines())
+            // Checked state is derived from the pattern itself, so manual edits
+            // and the checkbox can never disagree (spec §4.4).
+            r.cardLast4?.let { last4 ->
+                val lookahead = "(?=.*\\b$last4\\b)"
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = pattern.contains(lookahead),
+                        onCheckedChange = { checked ->
+                            pattern = if (checked) {
+                                com.samikrc.smsrelay.core.RegexGenerator.withCardLast4(pattern, last4)
+                            } else {
+                                com.samikrc.smsrelay.core.RegexGenerator.withoutCardLast4(pattern, last4)
+                            }
+                            savedMessage = null
+                        },
+                    )
+                    Text(
+                        "Include card's last 4 digits ($last4) in the pattern — useful when you " +
+                            "have multiple cards from the same bank",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+
+            MatchTable(
+                pattern,
+                com.samikrc.smsrelay.core.RegexGenerator.parseSamples(positives),
+                com.samikrc.smsrelay.core.RegexGenerator.parseSamples(negatives),
+            )
 
             if (pattern.isNotBlank()) {
                 var showLabelDialog by remember { mutableStateOf(false) }
@@ -692,18 +807,21 @@ fun PatternTab(repo: SettingsRepository) {
                             OutlinedTextField(
                                 value = label,
                                 onValueChange = { label = it },
-                                label = { Text("Label (optional, e.g. HDFC)") },
+                                label = { Text("Label (e.g. HDFC)") },
                                 singleLine = true,
                             )
                         },
                         confirmButton = {
-                            OutlinedButton(onClick = {
-                                scope.launch {
-                                    repo.addOtpPattern(label, pattern)
-                                    savedMessage = "Added to OTP patterns — it is now used for detection."
-                                }
-                                showLabelDialog = false
-                            }) { Text("Add") }
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        repo.addOtpPattern(label, pattern)
+                                        savedMessage = "Added to OTP patterns — it is now used for detection."
+                                    }
+                                    showLabelDialog = false
+                                },
+                                enabled = SettingsRepository.isValidLabel(label),
+                            ) { Text("Add") }
                         },
                         dismissButton = {
                             OutlinedButton(onClick = { showLabelDialog = false }) { Text("Cancel") }
@@ -739,7 +857,11 @@ fun PatternTab(repo: SettingsRepository) {
  */
 @Composable
 fun MatchTable(pattern: String, positives: List<String>, negatives: List<String>) {
-    val regex = remember(pattern) { runCatching { Regex(pattern) }.getOrNull() }
+    // Same DOTALL compile as the engine and generator, so the preview matches
+    // runtime behavior on multi-line messages (spec §4.1).
+    val regex = remember(pattern) {
+        runCatching { Regex(pattern, RegexOption.DOT_MATCHES_ALL) }.getOrNull()
+    }
     if (regex == null) {
         Text("Pattern is empty or invalid.", style = MaterialTheme.typography.bodySmall)
         return
@@ -757,15 +879,16 @@ fun MatchTable(pattern: String, positives: List<String>, negatives: List<String>
 }
 
 /**
- * Add/edit dialog for one OTP detection pattern (spec §4.3).
+ * Edit dialog for one existing OTP detection pattern (spec §4.3).
  *
- * The only way patterns are written: list rows are read-only so accidental
- * edits are impossible. The regex field validates live; the save action stays
- * disabled until the pattern compiles and is non-blank.
+ * The only way patterns are modified: list rows are read-only so accidental
+ * edits are impossible. New patterns are added exclusively via the Pattern
+ * tab wizard (§4.4). The fields validate live; save stays disabled until the
+ * label is non-blank and the regex compiles.
  *
- * @param title dialog heading ("Add…" or "Edit…")
- * @param initialLabel label to prefill, blank for a new entry
- * @param initialPattern regex source to prefill, blank for a new entry
+ * @param title dialog heading
+ * @param initialLabel label to prefill
+ * @param initialPattern regex source to prefill
  * @param onDismiss invoked when the dialog is cancelled or dismissed
  * @param onSave invoked with the trimmed label and validated pattern on confirm
  */
@@ -779,7 +902,7 @@ fun PatternEditDialog(
 ) {
     var label by remember { mutableStateOf(initialLabel) }
     var pattern by remember { mutableStateOf(initialPattern) }
-    val valid = SettingsRepository.isValidPattern(pattern)
+    val valid = SettingsRepository.isValidLabel(label) && SettingsRepository.isValidPattern(pattern)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
@@ -788,7 +911,13 @@ fun PatternEditDialog(
                 OutlinedTextField(
                     value = label,
                     onValueChange = { label = it },
-                    label = { Text("Label (optional, e.g. HDFC)") },
+                    label = { Text("Label (e.g. HDFC)") },
+                    isError = label.isNotEmpty() && !SettingsRepository.isValidLabel(label),
+                    supportingText = {
+                        if (!SettingsRepository.isValidLabel(label)) {
+                            Text("A label is required — contacts subscribe by label.")
+                        }
+                    },
                     singleLine = true,
                 )
                 OutlinedTextField(
@@ -903,3 +1032,60 @@ fun VerifyTriggerCard(entry: WhitelistEntry, triggerKeyword: String, onClose: ()
 
 /** How long the verification card listens for a trigger before timing out. */
 private const val VERIFY_TIMEOUT_SECONDS = 120
+
+/**
+ * Subscription editor for one whitelisted contact (spec §4.3): a checkbox per
+ * OTP pattern, keyed by label. Saving replaces the contact's subscriptions;
+ * the contact name and number are read-only here — the name still comes only
+ * from the contacts picker.
+ *
+ * @param entry the contact being edited
+ * @param patterns all configured patterns, offered as checkboxes
+ * @param onDismiss invoked when the dialog is cancelled or dismissed
+ * @param onSave invoked with the selected pattern ids on confirm
+ */
+@Composable
+fun ContactEditDialog(
+    entry: WhitelistEntry,
+    patterns: List<OTPPattern>,
+    onDismiss: () -> Unit,
+    onSave: (Set<String>) -> Unit,
+) {
+    var selected by remember { mutableStateOf(entry.subscribedPatternIds) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Bank OTP relay") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    if (entry.name.isNotBlank()) "${entry.name} — ${entry.number}" else entry.number,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                )
+                if (patterns.isEmpty()) {
+                    Text(
+                        "No patterns configured yet — add some under OTP detection patterns first.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                patterns.forEach { p ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = p.id in selected,
+                            onCheckedChange = { checked ->
+                                selected = if (checked) selected + p.id else selected - p.id
+                            },
+                        )
+                        Text(p.label.ifBlank { "(unnamed)" }, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            OutlinedButton(onClick = { onSave(selected) }) { Text("Save") }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}

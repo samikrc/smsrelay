@@ -28,6 +28,9 @@ class RelayEngineTest {
         RelayEngine.Config(
             whitelist = whitelist,
             windowDurationMillis = windowMillis,
+            // Test default: every whitelisted contact subscribed to the default pattern.
+            // Keys must be normalized, exactly like the engine's window owner.
+            subscriptions = whitelist.associate { PhoneNumber.normalize(it) to setOf(RelayEngine.DEFAULT_OTP_ID) },
         )
     )
 
@@ -60,16 +63,82 @@ class RelayEngineTest {
     }
 
     @Test
-    fun `a message matching any configured pattern is relayed`() {
+    fun `a message matching any subscribed pattern is relayed`() {
         val e = RelayEngine(
             RelayEngine.Config(
                 whitelist = setOf(wife),
-                otpPatterns = listOf(Regex("(?i)hdfc"), Regex("(?i)icici")),
+                otpPatterns = listOf(
+                    RelayEngine.OTPRule("hdfc", Regex("(?i)hdfc")),
+                    RelayEngine.OTPRule("icici", Regex("(?i)icici")),
+                ),
+                subscriptions = mapOf(wifeNormalized to setOf("hdfc", "icici")),
             )
         )
         e.onSmsReceived(wife, "OTP", now = 1000)
         val r = e.onSmsReceived(bank, "Your ICICI transaction code is 4321", now = 2000)
         assertEquals(Outcome.OTP_MATCHED_RELAYING, r.outcome)
+    }
+
+    @Test
+    fun `a match on a pattern the owner is not subscribed to is ignored`() {
+        val e = RelayEngine(
+            RelayEngine.Config(
+                whitelist = setOf(wife),
+                otpPatterns = listOf(
+                    RelayEngine.OTPRule("hdfc", Regex("(?i)hdfc")),
+                    RelayEngine.OTPRule("icici", Regex("(?i)icici")),
+                ),
+                subscriptions = mapOf(wifeNormalized to setOf("hdfc")),
+            )
+        )
+        e.onSmsReceived(wife, "OTP", now = 1000)
+        val r = e.onSmsReceived(bank, "Your ICICI transaction code is 4321", now = 2000)
+        assertEquals(Outcome.IGNORED_NOT_SUBSCRIBED, r.outcome)
+        assertTrue(r.effects.none { it is Effect.SendSms })
+        assertTrue(e.state is State.WindowOpen)
+    }
+
+    @Test
+    fun `subscriptions are per owner - one contact receiving does not affect another`() {
+        val other = "+919000000001"
+        val e = RelayEngine(
+            RelayEngine.Config(
+                whitelist = setOf(wife, other),
+                otpPatterns = listOf(
+                    RelayEngine.OTPRule("hdfc", Regex("(?i)hdfc")),
+                    RelayEngine.OTPRule("icici", Regex("(?i)icici")),
+                ),
+                subscriptions = mapOf(
+                    wifeNormalized to setOf("hdfc", "icici"),
+                    "919000000001" to setOf("icici"),
+                ),
+            )
+        )
+        // The other contact triggers, then an HDFC message arrives: they are
+        // subscribed to ICICI only, so it must not be relayed to them.
+        e.onSmsReceived(other, "OTP", now = 1000)
+        val hdfc = e.onSmsReceived("AX-HDFCBK", "OTP 123456 for HDFC Bank card", now = 2000)
+        assertEquals(Outcome.IGNORED_NOT_SUBSCRIBED, hdfc.outcome)
+        val icici = e.onSmsReceived("AX-ICICIB", "ICICI OTP 654321 for txn", now = 3000)
+        assertEquals(Outcome.OTP_MATCHED_RELAYING, icici.outcome)
+        val send = icici.effects.filterIsInstance<Effect.SendSms>().single()
+        assertEquals("919000000001", send.to)
+    }
+
+    @Test
+    fun `owner absent from the subscriptions map receives nothing`() {
+        val e = RelayEngine(
+            RelayEngine.Config(
+                whitelist = setOf(wife),
+                otpPatterns = listOf(RelayEngine.OTPRule("hdfc", Regex("(?i)hdfc"))),
+                subscriptions = emptyMap(),
+            )
+        )
+        val trigger = e.onSmsReceived(wife, "OTP", now = 1000)
+        assertEquals(Outcome.TRIGGER_ACCEPTED, trigger.outcome)
+        val r = e.onSmsReceived(bank, "HDFC OTP 123456", now = 2000)
+        assertEquals(Outcome.IGNORED_NOT_SUBSCRIBED, r.outcome)
+        assertTrue(e.state is State.WindowOpen)
     }
 
     @Test

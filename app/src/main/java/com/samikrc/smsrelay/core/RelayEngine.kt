@@ -17,20 +17,35 @@ class RelayEngine(
 ) {
 
     /**
+     * One OTP detection pattern with its stable identity (spec §4.3).
+     *
+     * @property id stable pattern id — contact subscriptions reference this, never the label
+     * @property regex compiled detection regex
+     */
+    data class OTPRule(
+        val id: String,
+        val regex: Regex,
+    )
+
+    /**
      * Runtime configuration of the engine, derived from user settings.
      *
      * @property whitelist normalized phone numbers allowed to trigger relays
      * @property triggerKeyword exact message body (trimmed, case-insensitive) that opens a window
      * @property windowDurationMillis how long a window stays open, in milliseconds
      * @property otpPatterns classification patterns deciding whether an SMS is OTP-looking;
-     *           a match by ANY entry suffices (spec §4.3). An empty list matches nothing —
+     *           a match by ANY entry the window owner is subscribed to suffices (spec §4.3).
+     *           An empty list — or an owner with no subscribed patterns — matches nothing:
      *           windows still open but no SMS is ever relayed.
+     * @property subscriptions normalized owner number -> ids of patterns they subscribed to;
+     *           owners absent from the map (or with an empty set) are subscribed to nothing
      */
     data class Config(
         val whitelist: Set<String> = emptySet(),
         val triggerKeyword: String = DEFAULT_TRIGGER,
         val windowDurationMillis: Long = DEFAULT_WINDOW_MILLIS,
-        val otpPatterns: List<Regex> = listOf(DEFAULT_OTP_REGEX),
+        val otpPatterns: List<OTPRule> = listOf(OTPRule(DEFAULT_OTP_ID, DEFAULT_OTP_REGEX)),
+        val subscriptions: Map<String, Set<String>> = emptyMap(),
     )
 
     /**
@@ -138,8 +153,11 @@ class RelayEngine(
         /** Whitelisted sender but not an exact trigger; never relayed. */
         IGNORED_WHITELISTED_NON_TRIGGER,
 
-        /** Window open but message doesn't match the OTP regex; window stays open. */
+        /** Window open but message doesn't match any OTP pattern; window stays open. */
         IGNORED_NOT_OTP,
+
+        /** Window open, message matches a pattern, but none the owner is subscribed to; window stays open. */
+        IGNORED_NOT_SUBSCRIBED,
 
         /** OTP-ish message arrived while another relay is pending; first match wins. */
         IGNORED_OTP_WHILE_RELAYING,
@@ -185,8 +203,8 @@ class RelayEngine(
      * Processes one incoming SMS according to the classification pipeline of
      * spec §3.1: whitelisted trigger -> open/replace window (or extend the
      * deadline of an in-flight relay); whitelisted non-trigger -> ignore;
-     * non-whitelisted during open window + OTP match (any configured pattern)
-     * -> relay; everything else -> ignore.
+     * non-whitelisted during open window + OTP match on a pattern the owner is
+     * subscribed to -> relay; everything else -> ignore.
      *
      * @param sender originating number or alphanumeric sender ID as received
      * @param body full message body
@@ -229,8 +247,11 @@ class RelayEngine(
         return when (val s = state) {
             is State.Idle -> Result(Outcome.IGNORED_NOT_WHITELISTED_NO_WINDOW, expiryEffects)
             is State.WindowOpen -> {
-                if (config.otpPatterns.none { it.containsMatchIn(body) }) {
+                val matching = config.otpPatterns.filter { it.regex.containsMatchIn(body) }
+                if (matching.isEmpty()) {
                     Result(Outcome.IGNORED_NOT_OTP, expiryEffects)
+                } else if (matching.none { it.id in config.subscriptions[s.window.owner].orEmpty() }) {
+                    Result(Outcome.IGNORED_NOT_SUBSCRIBED, expiryEffects)
                 } else {
                     state = State.Relaying(
                         PendingRelay(
@@ -361,7 +382,11 @@ class RelayEngine(
         /**
          * Strict default OTP detection regex (spec §4.1): message must contain
          * the standalone word "otp" (any case) and a standalone 4-8 digit number.
+         * DOTALL (`s`) lets the wildcards cross line breaks for multi-line SMSes.
          */
-        val DEFAULT_OTP_REGEX = Regex("(?i)(?=.*\\botp\\b)(?=.*\\b\\d{4,8}\\b).*")
+        val DEFAULT_OTP_REGEX = Regex("(?is)(?=.*\\botp\\b)(?=.*\\b\\d{4,8}\\b).*")
+
+        /** Stable id of the seeded default pattern (spec §4.3). */
+        const val DEFAULT_OTP_ID = "default"
     }
 }

@@ -73,11 +73,12 @@ Every incoming SMS is evaluated in this exact order:
 2. **Is a window currently open (not expired)?**
    - **No** → ignore. No logging-worthy event, though it may be counted for diagnostics.
    - **Yes** → continue to step 3.
-3. **Does the message match any configured OTP detection pattern (§4.3)?**
-   - **No** → ignore; window stays open. Non-OTP messages never consume the window.
+3. **Does the message match any OTP detection pattern the window owner is subscribed to (§4.3)?**
+   - **No pattern matches the body at all** → ignore; window stays open. Non-OTP messages never consume the window.
+   - **Matches a pattern, but none the owner is subscribed to** → ignore; window stays open (outcome `IGNORED_NOT_SUBSCRIBED` in the diagnostic log — the message was OTP-looking for *someone*, just not this owner).
    - **Yes** → **relay**: forward the message body **verbatim** via SMS to the window owner's number, then close the window.
 
-   An empty pattern list matches nothing — windows still open and acks are still sent (with the warning variant of §3.4), but no SMS is ever relayed until a pattern is configured.
+   An empty pattern list, or an owner subscribed to nothing, matches nothing — windows still open and acks are still sent (with a warning variant of §3.4), but no SMS is ever relayed until the owner has at least one subscribed pattern.
 
 ### 3.2 Forwarded message format
 
@@ -104,7 +105,10 @@ When a trigger is accepted, the app sends one acknowledgment SMS back to the req
 
 Without a name each variant drops the name (e.g. `Got it. The next OTP SMS will be forwarded to you automatically.`).
 
-**Warning variant:** if no OTP detection patterns are configured at the time the trigger is accepted (§4.3 — the strict empty list), the ack instead reads the fixed text `Ack: however no SMS would be sent - no matching rule` (no name, no variation — clarity beats variety for an error condition), so the requester is not left waiting for a relay that can never happen.
+**Warning variants:** the ack warns the requester instead of promising a relay that can never happen — both are fixed text, no name, no variation (clarity beats variety for error conditions):
+
+- No OTP detection patterns configured at all (§4.3 — the strict empty list): `Ack: however no SMS would be sent - no matching rule`
+- Patterns exist, but the requester is subscribed to none of them (§4.3 subscriptions): `Ack: no OTP banks assigned to you - no SMS would be sent`
 
 The ack is best-effort (single attempt, no retry) — its failure never affects the relay itself. No other status SMSes (timeout notices, relay confirmations) are sent; the forwarded OTP is the only other message the requester receives.
 
@@ -127,6 +131,8 @@ Numbers are normalized before comparison so that whitelisted entries match regar
 | Multiple OTP-ish SMS arrive in one window | First one is relayed; window closes; rest ignored |
 | Trigger keyword with extra whitespace / different case (`" otp "`, `"Otp"`) | Valid trigger (trimmed, case-insensitive) + ack SMS to requester |
 | Trigger accepted while no OTP patterns are configured | Window opens normally + warning ack (`no SMS would be sent - no matching rule`); nothing can match until a pattern is added |
+| Trigger accepted from a contact subscribed to no patterns | Window opens normally + warning ack (`no OTP banks assigned to you - no SMS would be sent`); nothing matches until the contact is assigned patterns |
+| OTP-looking SMS matches a pattern the window owner is not subscribed to | Ignored (`IGNORED_NOT_SUBSCRIBED`); window stays open |
 | Trigger keyword embedded in a longer message (`"send otp pls"`) | **Not** a trigger — exact match only |
 | Phone reboots | Service auto-restarts via boot receiver; any open window is restored if unexpired, or discarded if past expiry |
 | Forward send fails | Retry ~1/min until window expiry, then drop + log |
@@ -137,10 +143,10 @@ Numbers are normalized before comparison so that whitelisted entries match regar
 ### 4.1 Default regex
 
 ```
-(?i)(?=.*\botp\b)(?=.*\b\d{4,8}\b).*
+(?is)(?=.*\botp\b)(?=.*\b\d{4,8}\b).*
 ```
 
-Semantics: the message must contain the standalone word "OTP" (any case) **and** at least one standalone 4–8 digit number, in any order.
+Semantics: the message must contain the standalone word "OTP" (any case) **and** at least one standalone 4–8 digit number, in any order. The `s` (DOTALL) flag lets the `.*` wildcards cross line breaks, so multi-line OTP messages (e.g. the word "OTP" on one line and the code on the next) match. All patterns are additionally compiled centrally with `RegexOption.DOT_MATCHES_ALL`, so even saved patterns lacking the inline `s` flag match across lines.
 
 ### 4.2 Rationale
 
@@ -159,18 +165,21 @@ The strict bias is deliberate:
 
 Known limitation: services that use phrases like "verification code" without the literal word "OTP" will not match the default. The regex is user-editable in settings for exactly this reason; a wider variant is `(?i)(?=.*\b(otp|verification|passcode)\b)(?=.*\b\d{4,8}\b).*`.
 
-### 4.3 Configurability: a list of labeled patterns
+### 4.3 Configurability: a list of labeled patterns, per-contact subscriptions
 
-Detection uses a user-managed **list of patterns**, one per bank/service typically. A message is OTP-looking when it matches **any** entry (logical OR). Each entry has a regex plus an **optional label** (e.g. "HDFC") shown in the list so entries can be told apart.
+Detection uses a user-managed **list of patterns**, one per bank/service typically. A message is OTP-looking when it matches **any** entry the window owner is subscribed to (logical OR over the subscribed subset). Each entry has a regex, a **mandatory label** (e.g. "HDFC") shown in the list, and a **stable internal id** that never changes on edit.
 
-- **Add/edit** happen only through an explicit dialog (the list rows themselves are read-only with an edit action) — the regex is the safety-critical knob of the whole app, so accidental edits must be impossible.
-- **Validation on input:** invalid regex input is rejected with feedback and never saved; blank or whitespace-only patterns are treated as invalid — `Regex("")` compiles and matches everything, which would relay arbitrary traffic. Entries can be removed freely.
-- **Empty list is strict:** with zero entries, nothing ever matches (§3.1). The requester is warned via the ack variant of §3.4; the settings screen shows a warning that no OTP can be detected.
-- Changing the list requires no rebuild.
+- **Add/edit** are deliberate actions only: editing happens through an explicit dialog (the list rows themselves are read-only with edit/delete icon actions), and adding goes through the Pattern tab wizard (§4.4) — the settings "Add pattern" button simply switches to that tab rather than offering a bare regex box. The regex is the safety-critical knob of the whole app, so accidental edits must be impossible. Labels are required (migrated pre-label data falls back to a default label).
+- **Validation on input:** invalid regex input is rejected with feedback and never saved; blank or whitespace-only patterns are treated as invalid — `Regex("")` compiles and matches everything, which would relay arbitrary traffic. Entries can be removed freely; deleting a pattern implicitly removes it from every contact's subscriptions.
+- **Subscriptions:** each whitelisted contact subscribes to a set of patterns (assigned via the contact's edit action, shown as a checkbox list of labels). Subscriptions track pattern **ids**, not labels — renaming a label never drops assignments. **A newly added contact starts subscribed to nothing**; the settings list shows a red hint ("Edit to assign Bank OTP relay") until at least one existing pattern is assigned.
+- **Empty list or zero subscriptions is strict:** with zero entries (or an owner subscribed to none), nothing ever matches (§3.1). The requester is warned via the matching ack variant of §3.4; the settings screen shows a warning that no OTP can be detected.
+- Changing the list or subscriptions requires no rebuild.
 
 ### 4.4 Deriving a pattern from samples (self-serve wizard)
 
 Users should not need to know regex syntax. The Pattern tab offers a **generate-from-samples** flow: paste a few real OTP SMSes (one per line) and optionally non-OTP messages that must not match, and the app derives a candidate pattern.
+
+**Input format:** each field accepts one message per line; to include **multi-line messages**, separate messages with a blank line instead — a block between blank lines is one sample and may span any number of lines. Input with no blank lines keeps the one-per-line behavior. All matching (validation, preview table, runtime engine) compiles patterns with DOTALL semantics so generated candidates cross line breaks.
 
 **Algorithm (deterministic, no ML):**
 
@@ -182,7 +191,9 @@ Users should not need to know regex syntax. The Pattern tab offers a **generate-
    - *Digits only* — always flagged with a warning; never auto-selected silently.
 3. **Validation**: a candidate is acceptable only if it matches **100% of positives** and **0 negatives**. The strictest acceptable candidate is selected. If none passes, the wizard reports which candidate failed on which samples instead of silently loosening.
 
-**UI behavior:** the generated pattern lands in an editable field; a live test table shows every pasted sample with match/no-match against the current pattern; an explicit "Add to OTP patterns" action prompts for an optional label and appends it to the pattern list of §4.3 — it never silently replaces existing entries. Users can always edit or reject the result before adding — the wizard is a starting point, not a lock-in.
+**Card last-4 option:** many bank OTP messages embed the card's last 4 digits next to a phrase like "ending" / "ending with" / "ending in" / "xx". If every positive sample contains the same 4-digit run in such a context, the wizard offers a checkbox — *"Include card's last 4 digits (8089) in the pattern"* (off by default). Checking it narrows the pattern with a literal lookahead `(?=.*\b8089\b)` inserted after the case-insensitive flag, so only that card's OTPs match — useful when the same bank issues several cards whose OTPs must be told apart.
+
+**UI behavior:** the wizard is a local utility — nothing is sent to any server (stated in bold at the top of the tab). The generated pattern lands in an editable field; a live test table shows every pasted sample with match/no-match against the current pattern; an explicit "Add to OTP patterns" action prompts for a (mandatory) label and appends it to the pattern list of §4.3 — it never silently replaces existing entries. Users can always edit or reject the result before adding — the wizard is a starting point, not a lock-in.
 
 **Known limits (accepted):** heterogeneous samples may yield only the keyword+digits fallback; samples containing no 4–8 digit run yield no pattern; the literal-anchor candidate is format-specific by construction and will not catch a bank that rewords its messages.
 
@@ -194,13 +205,13 @@ bias of §4.2 (any message arriving during a window would be relayed).
 
 | Setting | Default | Notes |
 |---|---|---|
-| Whitelisted numbers | empty | Entries are added **only via the system contact picker** — never typed manually — so a mistyped digit cannot silently break triggering or, worse, send an OTP to a wrong number. The contact's display name is captured at pick time (via the picker's temporary read grant; no READ_CONTACTS permission) and shown in the list. Numbers are normalized on save. Removal is free-form. Empty whitelist = app relays nothing, ever. |
-| Trigger keyword | `OTP` | Exact-match, case-insensitive, trimmed. |
-| Window duration | 10 minutes | |
-| OTP detection patterns | one entry: the default regex of §4.1 | Labeled pattern list per §4.3 — read-only rows with explicit edit/add/remove actions; new entries can be derived from pasted samples via the Pattern tab (§4.4) |
+| Whitelisted numbers | empty | Entries are added **only via the system contact picker** — never typed manually — so a mistyped digit cannot silently break triggering or, worse, send an OTP to a wrong number. The contact's display name is captured at pick time (via the picker's temporary read grant; no READ_CONTACTS permission) and shown in the list. Numbers are normalized on save. Each row carries three bordered icon actions — **Verify** (hidden once proven, §5 verification), **Edit** (subscriptions only: checkbox list of pattern labels), **Delete**. Below the number, assigned pattern labels are shown as small tonal (non-clickable) pills so they read as tags rather than buttons; a red hint appears instead until at least one pattern is assigned (new contacts default to none, §4.3). Empty whitelist = app relays nothing, ever. |
+| Trigger keyword | `OTP` | Exact-match, case-insensitive, trimmed. Must be a **single word** — input containing internal whitespace is rejected with validation feedback (the previous valid keyword stays in effect). |
+| Window duration | 10 minutes | Integer minutes, strictly between 1 and 15 (i.e. 2–14). Out-of-range input is rejected with feedback; the previous valid duration stays in effect. |
+| OTP detection patterns | one entry: label "Default OTP", regex of §4.1 | Labeled pattern list per §4.3 — read-only rows with bordered edit/delete icon actions; labels mandatory; "Add pattern" switches to the Pattern tab, where new entries are derived from pasted samples (§4.4) |
 | Service enabled | on | Master toggle for the relay service. Turning it off stops the foreground service and closes any open window, dropping a pending relay (logged; no further send attempts). |
 
-The screen also shows current status at a glance: whether the service is running and whether a window is currently open (and when it expires). Until acknowledged, a prominent warning instructs the installer to switch the phone to non-RCS mode (§2.2).
+The screen also shows current status at a glance: whether the service is running and whether a window is currently open (and when it expires). The app has three tabs — Settings, History, Pattern; the system Back action from any non-Settings tab returns to Settings instead of exiting the app (Back on Settings exits). Until acknowledged, a prominent warning instructs the installer to switch the phone to non-RCS mode (§2.2).
 
 **Trigger verification (per whitelist entry):** since RCS state cannot be detected programmatically (§2.2), each whitelisted entry offers a "Verify" action that tests the property that actually matters — whether triggers from that phone arrive as SMS. The flow instructs the installer to send the trigger keyword from that phone and listens for up to 2 minutes: if a window opens (or an in-flight relay is extended) owned by that number, the entry is verified — green confirmation; on timeout, a red warning points at RCS as the likely cause with a retry option. The explicit flow uses the real pipeline: the test trigger opens a genuine window and sends the §3.4 ack, doubling as end-to-end confirmation for both installer and requester.
 

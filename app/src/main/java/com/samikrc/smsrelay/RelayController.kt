@@ -417,11 +417,13 @@ class RelayController private constructor() {
     // relay that can never happen.
     private suspend fun sendAck(context: Context, to: String) {
         val settings = SettingsRepository(context).current()
-        val message = if (settings.compiledOtpPatterns().isEmpty()) {
-            ACK_MESSAGE_NO_PATTERNS
-        } else {
-            val name = settings.whitelist.firstOrNull { PhoneNumber.matches(it.number, to) }?.name.orEmpty()
-            AckMessage.compose(name)
+        val entry = settings.whitelist.firstOrNull { PhoneNumber.matches(it.number, to) }
+        val hasAssignedPattern = entry != null &&
+            settings.otpPatterns.any { it.id in entry.subscribedPatternIds }
+        val message = when {
+            settings.compiledOtpPatterns().isEmpty() -> ACK_MESSAGE_NO_PATTERNS
+            !hasAssignedPattern -> ACK_MESSAGE_NO_ASSIGNED_PATTERNS
+            else -> AckMessage.compose(entry.name)
         }
         runCatching {
             SMSSender.send(context, to, message, UUID.randomUUID().toString())
@@ -465,6 +467,9 @@ class RelayController private constructor() {
     companion object {
         /** Ack variant sent when no OTP detection patterns are configured (spec §3.4). */
         const val ACK_MESSAGE_NO_PATTERNS = "Ack: however no SMS would be sent - no matching rule"
+
+        /** Ack variant sent when patterns exist but the requester is subscribed to none (spec §3.4). */
+        const val ACK_MESSAGE_NO_ASSIGNED_PATTERNS = "Ack: no OTP banks assigned to you - no SMS would be sent"
 
         /** Process-wide singleton instance. */
         val instance: RelayController by lazy { RelayController() }
